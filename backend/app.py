@@ -1,0 +1,1873 @@
+"""
+Knowledge Graph Application - Backend
+Flask + Neo4j + SQLite + LLM (OpenAI-compatible)
+"""
+
+import os
+import json
+import uuid
+import sqlite3
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from flask import Flask, request, jsonify, send_from_directory
+from flask_cors import CORS
+from neo4j import GraphDatabase
+from openai import OpenAI
+from welding_demo import (
+    DEMO_PROJECT_ID,
+    DEMO_PROJECT_NAME,
+    WELDING_DEMO_GRAPH,
+    WELDING_MERGE_DEMO_GRAPH,
+    WELDING_SCHEMA_DEF,
+)
+
+# ── Config ──────────────────────────────────────────────
+NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
+NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
+NEO4J_PASS = os.getenv("NEO4J_PASS", "knowledge2024")
+UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "uploads"))
+DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "knowledge.db"))
+
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+
+app = Flask(__name__)
+CORS(app)
+
+# ── Neo4j Driver ────────────────────────────────────────
+driver = None
+
+
+def get_neo4j_driver():
+    """Create the Neo4j driver lazily so unit tests can import this module safely."""
+    global driver
+    if driver is None:
+        driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASS))
+    return driver
+
+
+def run_cypher(query, params=None):
+    """Execute a Cypher query and return records."""
+    with get_neo4j_driver().session() as session:
+        result = session.run(query, params or {})
+        return [record.data() for record in result]
+
+
+def sanitize_graph_identifier(value, field_name):
+    """Return a safe Neo4j label/type identifier or reject an empty value."""
+    value = str(value or "").strip().replace(" ", "_")
+    sanitized = "".join(char for char in value if char.isalnum() or char == "_")
+    if not sanitized:
+        raise GraphValidationError("invalid_identifier", f"{field_name} 不能为空")
+    return sanitized
+
+
+def validate_editable_properties(properties, protected_keys):
+    """Validate user-editable Neo4j properties and protect system metadata."""
+    if properties is None:
+        return {}
+    if not isinstance(properties, dict):
+        raise GraphValidationError("invalid_properties", "properties 必须是对象")
+    forbidden = sorted(set(properties) & set(protected_keys))
+    if forbidden:
+        raise GraphValidationError(
+            "protected_properties", f"不能修改系统属性：{', '.join(forbidden)}"
+        )
+    for key, value in properties.items():
+        if not str(key).strip():
+            raise GraphValidationError("invalid_property_key", "属性名不能为空")
+        scalar = value is None or isinstance(value, (str, int, float, bool))
+        scalar_list = isinstance(value, list) and all(
+            item is None or isinstance(item, (str, int, float, bool)) for item in value
+        )
+        if not scalar and not scalar_list:
+            raise GraphValidationError("invalid_property_value", f"属性 {key} 不支持嵌套对象")
+    return dict(properties)
+
+
+# ── SQLite Setup ────────────────────────────────────────
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS projects (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT,
+            schema_def TEXT,
+            created_at TEXT,
+            updated_at TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS upload_history (
+            id TEXT PRIMARY KEY,
+            project_id TEXT,
+            filename TEXT,
+            file_type TEXT,
+            node_count INTEGER DEFAULT 0,
+            edge_count INTEGER DEFAULT 0,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT,
+            FOREIGN KEY (project_id) REFERENCES projects(id)
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS merge_reviews (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            groups_json TEXT NOT NULL,
+            status TEXT DEFAULT 'pending',
+            created_at TEXT,
+            confirmed_at TEXT,
+            FOREIGN KEY (project_id) REFERENCES projects(id)
+        )
+    """)
+    conn.commit()
+    conn.close()
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def ensure_demo_project():
+    """Create or refresh the built-in welding demo project metadata."""
+    now = datetime.utcnow().isoformat()
+    db = get_db()
+    row = db.execute("SELECT id FROM projects WHERE id=?", (DEMO_PROJECT_ID,)).fetchone()
+    if row:
+        db.execute(
+            "UPDATE projects SET name=?, description=?, schema_def=?, updated_at=? WHERE id=?",
+            (
+                DEMO_PROJECT_NAME,
+                "内置离线示例：焊接缺陷、样本、图片、200ms 电压/电流/声音波形、工艺因素和检测方法。",
+                WELDING_SCHEMA_DEF,
+                now,
+                DEMO_PROJECT_ID,
+            ),
+        )
+    else:
+        db.execute(
+            "INSERT INTO projects (id, name, description, schema_def, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+            (
+                DEMO_PROJECT_ID,
+                DEMO_PROJECT_NAME,
+                "内置离线示例：焊接缺陷、样本、图片、200ms 电压/电流/声音波形、工艺因素和检测方法。",
+                WELDING_SCHEMA_DEF,
+                now,
+                now,
+            ),
+        )
+    db.commit()
+    db.close()
+    return DEMO_PROJECT_ID
+
+
+if os.getenv("KG_SKIP_BOOTSTRAP") != "1":
+    init_db()
+    ensure_demo_project()
+
+
+# ── File Parsers ────────────────────────────────────────
+def parse_txt(filepath):
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def parse_csv(filepath):
+    import csv
+    rows = []
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        reader = csv.reader(f)
+        for row in reader:
+            rows.append(row)
+    if not rows:
+        return ""
+    header = rows[0]
+    lines = [",".join(header)]
+    for row in rows[1:]:
+        lines.append(",".join(row))
+    return "\n".join(lines)
+
+
+def parse_json_file(filepath):
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        data = json.load(f)
+    return json.dumps(data, ensure_ascii=False, indent=2)
+
+
+def parse_docx(filepath):
+    from docx import Document
+    doc = Document(filepath)
+    return "\n".join([p.text for p in doc.paragraphs if p.text.strip()])
+
+
+def parse_pdf(filepath):
+    from PyPDF2 import PdfReader
+    reader = PdfReader(filepath)
+    texts = []
+    for page in reader.pages:
+        t = page.extract_text()
+        if t:
+            texts.append(t)
+    return "\n".join(texts)
+
+
+def parse_xlsx(filepath):
+    from openpyxl import load_workbook
+    wb = load_workbook(filepath, read_only=True)
+    lines = []
+    for sheet in wb.sheetnames:
+        ws = wb[sheet]
+        for row in ws.iter_rows(values_only=True):
+            line = ",".join([str(c) if c is not None else "" for c in row])
+            lines.append(line)
+    return "\n".join(lines)
+
+
+def parse_md(filepath):
+    with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+PARSERS = {
+    ".txt": parse_txt,
+    ".csv": parse_csv,
+    ".json": parse_json_file,
+    ".docx": parse_docx,
+    ".pdf": parse_pdf,
+    ".xlsx": parse_xlsx,
+    ".xls": parse_xlsx,
+    ".md": parse_md,
+    ".markdown": parse_md,
+}
+
+
+def parse_file(filepath):
+    ext = os.path.splitext(filepath)[1].lower()
+    parser = PARSERS.get(ext)
+    if parser:
+        return parser(filepath)
+    # fallback: try as text
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except Exception:
+        return ""
+
+
+# ── LLM Entity Extraction ──────────────────────────────
+def get_llm_config(overrides=None):
+    """Read DeepSeek/OpenAI-compatible configuration when AI extraction is used."""
+    overrides = overrides or {}
+    api_key = (
+        overrides.get("api_key")
+        or os.getenv("DEEPSEEK_API_KEY")
+        or os.getenv("OPENAI_API_KEY")
+    )
+    if not api_key:
+        raise RuntimeError("DEEPSEEK_API_KEY 未配置。离线 demo 可正常使用；如需 AI 抽取，请先设置 API Key。")
+
+    base_url = (
+        overrides.get("base_url")
+        or os.getenv("DEEPSEEK_BASE_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or "https://api.deepseek.com"
+    )
+    model = (
+        overrides.get("model")
+        or os.getenv("DEEPSEEK_MODEL")
+        or os.getenv("OPENAI_MODEL")
+        or "deepseek-chat"
+    )
+    return api_key, base_url, model
+
+
+def get_openai_client(llm_config=None):
+    """Create an OpenAI-compatible client for DeepSeek or legacy providers."""
+    api_key, base_url, _ = get_llm_config(llm_config)
+    return OpenAI(api_key=api_key, base_url=base_url)
+
+
+class GraphValidationError(ValueError):
+    """Validation error with a machine-readable code for extraction recovery."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class JsonParseError(ValueError):
+    """JSON parsing error with original content for repair attempts."""
+
+    def __init__(self, message, content):
+        super().__init__(message)
+        self.content = content
+
+
+class LLMTruncatedError(ValueError):
+    """Raised when the provider stops because max_tokens was exhausted."""
+
+
+def normalize_graph_data(data, drop_invalid_edges=False):
+    """Validate the LLM response before inserting it into Neo4j."""
+    if not isinstance(data, dict):
+        raise GraphValidationError("not_object", "AI 返回内容不是 JSON 对象")
+
+    nodes = data.get("nodes")
+    edges = data.get("edges")
+    if not isinstance(nodes, list) or not isinstance(edges, list):
+        raise GraphValidationError("missing_arrays", "AI 返回 JSON 缺少 nodes 或 edges 数组")
+
+    for idx, node in enumerate(nodes, start=1):
+        if not isinstance(node, dict):
+            raise GraphValidationError("invalid_node", f"第 {idx} 个节点不是 JSON 对象")
+        if not node.get("id") or not node.get("label"):
+            raise GraphValidationError("invalid_node", f"第 {idx} 个节点缺少 id 或 label")
+        node.setdefault("name", node["id"])
+        if not isinstance(node.get("properties", {}), dict):
+            raise GraphValidationError("invalid_properties", f"节点 {node['id']} 的 properties 必须是 JSON 对象")
+        node.setdefault("properties", {})
+
+    node_ids = {node["id"] for node in nodes}
+    valid_edges = []
+    for idx, edge in enumerate(edges, start=1):
+        if not isinstance(edge, dict):
+            raise GraphValidationError("invalid_edge", f"第 {idx} 条关系不是 JSON 对象")
+        if not edge.get("source") or not edge.get("target") or not edge.get("type"):
+            raise GraphValidationError("invalid_edge", f"第 {idx} 条关系缺少 source、target 或 type")
+        if edge["source"] not in node_ids or edge["target"] not in node_ids:
+            if drop_invalid_edges:
+                continue
+            raise GraphValidationError("missing_edge_node", f"第 {idx} 条关系引用了不存在的节点")
+        if not isinstance(edge.get("properties", {}), dict):
+            raise GraphValidationError("invalid_properties", f"关系 {edge['type']} 的 properties 必须是 JSON 对象")
+        edge.setdefault("properties", {})
+        valid_edges.append(edge)
+
+    return {"nodes": nodes, "edges": valid_edges if drop_invalid_edges else edges}
+
+
+def generate_node_id():
+    """Generate the opaque identifier used for every newly persisted node."""
+    return f"node_{uuid.uuid4()}"
+
+
+def remap_graph_node_ids(graph):
+    """Assign generated IDs to a new graph and rewrite all edge references."""
+    graph = normalize_graph_data({
+        "nodes": [dict(node) for node in graph.get("nodes", [])],
+        "edges": [dict(edge) for edge in graph.get("edges", [])],
+    })
+    id_map = {node["id"]: generate_node_id() for node in graph["nodes"]}
+    remapped_nodes = [{**node, "id": id_map[node["id"]]} for node in graph["nodes"]]
+    remapped_edges = [
+        {**edge, "source": id_map[edge["source"]], "target": id_map[edge["target"]]}
+        for edge in graph["edges"]
+    ]
+    return {"nodes": remapped_nodes, "edges": remapped_edges}
+
+
+NODE_ALIAS_MAP = {
+    "WeldingDefect": {
+        "porosity": "porosity",
+        "defectporosity": "porosity",
+        "气孔": "porosity",
+        "孔隙": "porosity",
+        "烧穿": "burnthrough",
+        "burnthrough": "burnthrough",
+        "burnthroughdefect": "burnthrough",
+        "defectburnthrough": "burnthrough",
+        "未熔合": "lackoffusion",
+        "lackoffusion": "lackoffusion",
+        "defectlackoffusion": "lackoffusion",
+        "变形": "warping",
+        "warping": "warping",
+        "飞溅": "spatter",
+        "spatter": "spatter",
+        "弧坑裂纹": "cratercracks",
+        "cratercracks": "cratercracks",
+    },
+    "DetectionMethod": {
+        "多模态融合": "multimodalfusion",
+        "多模态融合检测": "multimodalfusion",
+        "multimodalfusion": "multimodalfusion",
+        "multimodalanomalydetection": "multimodalfusion",
+        "methodmultimodal": "multimodalfusion",
+        "methodmultimodalfusion": "multimodalfusion",
+        "methodmultimodalanomalydetection": "multimodalfusion",
+        "methodlatemultimodal": "multimodalfusion",
+        "methodlatefusionmultimodal": "multimodalfusion",
+    },
+    "Feature": {
+        "auc": "auc",
+        "auc指标": "auc",
+        "auc评分": "auc",
+        "aucmetric": "auc",
+        "featureauc": "auc",
+        "featureaucscore": "auc",
+    },
+}
+
+
+def normalize_node_text(value):
+    """Normalize ids/names for deterministic graph node merging."""
+    value = str(value or "").strip().lower()
+    for old, new in (
+        ("_", ""),
+        ("-", ""),
+        (" ", ""),
+        ("/", ""),
+        ("(", ""),
+        (")", ""),
+        ("w/", "with"),
+    ):
+        value = value.replace(old, new)
+    for prefix in ("defect", "method", "feature"):
+        if value.startswith(prefix) and len(value) > len(prefix):
+            without_prefix = value[len(prefix):]
+            if without_prefix in {"porosity", "burnthrough", "lackoffusion", "multimodalfusion", "auc", "aucscore"}:
+                value = without_prefix
+    return value
+
+
+def canonical_node_key(node):
+    """Return a stable merge key; different labels intentionally do not merge."""
+    label = node.get("label", "Entity")
+    candidates = [
+        normalize_node_text(node.get("name")),
+        normalize_node_text(node.get("id")),
+    ]
+    aliases = NODE_ALIAS_MAP.get(label, {})
+    for candidate in candidates:
+        if candidate in aliases:
+            return f"{label}:{aliases[candidate]}"
+    return f"{label}:{candidates[0] or candidates[1]}"
+
+
+def choose_node_name(current, candidate):
+    """Prefer Chinese display names, then the more readable/specific name."""
+    current = current or ""
+    candidate = candidate or ""
+    if not current:
+        return candidate
+    if not candidate:
+        return current
+    current_has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in current)
+    candidate_has_cjk = any("\u4e00" <= ch <= "\u9fff" for ch in candidate)
+    if candidate_has_cjk and not current_has_cjk:
+        return candidate
+    if current_has_cjk and not candidate_has_cjk:
+        return current
+    return candidate if len(candidate) > len(current) else current
+
+
+def merge_graph_data(graphs):
+    """Merge graph chunks and deduplicate semantically equivalent nodes/edges."""
+    merged_nodes = {}
+    merged_edges = {}
+    node_key_by_id = {}
+
+    for graph in graphs:
+        for node in graph.get("nodes", []):
+            node_key = canonical_node_key(node)
+            node_key_by_id[node["id"]] = node_key
+            if node_key not in merged_nodes:
+                merged_nodes[node_key] = {
+                    # Keep an existing representative ID. New ingestion paths
+                    # perform one UUID remap after all chunk merging is done.
+                    "id": node["id"],
+                    "label": node.get("label", "Entity"),
+                    "name": node.get("name", node["id"]),
+                    "properties": dict(node.get("properties", {})),
+                }
+                merged_nodes[node_key]["properties"].setdefault("merged_from", [])
+            else:
+                existing = merged_nodes[node_key]
+                existing["label"] = existing.get("label") or node.get("label", "Entity")
+                existing["name"] = choose_node_name(existing.get("name"), node.get("name", node["id"]))
+                existing["properties"].update(node.get("properties", {}))
+            merged_from = merged_nodes[node_key]["properties"].setdefault("merged_from", [])
+            if node["id"] not in merged_from:
+                merged_from.append(node["id"])
+
+        for edge in graph.get("edges", []):
+            source_key = node_key_by_id.get(edge["source"])
+            target_key = node_key_by_id.get(edge["target"])
+            if not source_key or not target_key or source_key == target_key:
+                continue
+            props = dict(edge.get("properties", {}))
+            edge_key = (
+                source_key,
+                target_key,
+                edge["type"],
+                json.dumps(props, ensure_ascii=False, sort_keys=True),
+            )
+            if edge_key not in merged_edges:
+                merged_edges[edge_key] = {
+                    "source": merged_nodes[source_key]["id"],
+                    "target": merged_nodes[target_key]["id"],
+                    "type": edge["type"],
+                    "properties": props,
+                }
+
+    return normalize_graph_data({
+        "nodes": list(merged_nodes.values()),
+        "edges": list(merged_edges.values()),
+    })
+
+
+def build_llm_node_merge_prompts(graph):
+    """Build prompts that ask the LLM for merge groups only, not a rewritten graph."""
+    nodes = graph.get("nodes", [])
+    edges = graph.get("edges", [])
+    degree_by_id = {node["id"]: 0 for node in nodes}
+    for edge in edges:
+        if edge.get("source") in degree_by_id:
+            degree_by_id[edge["source"]] += 1
+        if edge.get("target") in degree_by_id:
+            degree_by_id[edge["target"]] += 1
+
+    compact_nodes = []
+    for node in nodes:
+        properties = node.get("properties", {})
+        compact_nodes.append({
+            "id": node["id"],
+            "label": node.get("label", "Entity"),
+            "name": node.get("name", node["id"]),
+            "properties": {
+                key: properties[key]
+                for key in list(properties.keys())[:6]
+                if key not in {"project_id", "node_id"}
+            },
+            "degree": degree_by_id.get(node["id"], 0),
+        })
+
+    system_prompt = """你是知识图谱节点融合助手。请判断哪些节点表达同一个真实概念，并只返回 JSON。
+
+重要规则：
+1. 只输出 JSON，不要解释，不要使用 markdown。
+2. 只返回需要合并的节点组；不需要合并的节点不要返回。
+3. 默认只能合并 label 完全相同的节点。
+4. 可以合并同义词、英文/中文翻译、缩写、不同 id 表达的同一概念。
+5. 不要因为两个节点有关联、同属一个样本或名称里包含相同词就合并。
+6. 不要合并 Sample 与 WeldingDefect、Feature 与 DetectionMethod 等不同类型节点。
+7. label 相同只是必要条件，不是合并理由。绝对不能把某个 label 的所有节点放在一组。
+8. 每个组内的所有节点必须指向同一个具体概念；如果理由是“不合并”、“概念不同”或“无明确同义关系”，该组必须完全不返回。
+
+错误示例（不得返回）：
+{"node_ids": ["重构误差", "视频特征", "时间窗口平滑"], "reason": "都是 Feature，但概念不同"}
+
+正确示例（可返回）：
+{"node_ids": ["porosity", "weld_porosity", "气孔"], "reason": "都表示焊缝气孔这一具体缺陷"}
+
+返回格式：
+{
+  "groups": [
+    {"node_ids": ["node_a", "node_b"], "reason": "它们是同一概念的不同写法"}
+  ]
+}"""
+
+    user_prompt = f"""请从以下节点中找出语义重复、同义或翻译关系的节点组。
+
+节点 JSON：
+{json.dumps(compact_nodes, ensure_ascii=False, default=str)}
+
+请只返回 JSON。"""
+    return system_prompt, user_prompt
+
+
+def request_llm_node_merge_groups(client, model, graph):
+    """Ask an OpenAI-compatible model to suggest duplicate node groups."""
+    system_prompt, user_prompt = build_llm_node_merge_prompts(graph)
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0,
+        max_tokens=int(os.getenv("LLM_MERGE_MAX_TOKENS", "6000")),
+        response_format={"type": "json_object"},
+    )
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise LLMTruncatedError("AI 节点融合返回内容被截断")
+    return choice.message.content
+
+
+def load_llm_merge_groups(content, graph, allow_cross_label=False):
+    """Parse and validate LLM merge groups while dropping unsafe suggestions."""
+    content = strip_json_markdown(content)
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as e:
+        raise JsonParseError(f"AI 节点融合返回内容不是合法 JSON：{e.msg}", content) from e
+
+    raw_groups = data.get("groups", data.get("merge_groups", []))
+    if not isinstance(raw_groups, list):
+        raise GraphValidationError("invalid_merge_groups", "AI 节点融合 JSON 缺少 groups 数组")
+
+    node_by_id = {node["id"]: node for node in graph.get("nodes", [])}
+    used_node_ids = set()
+    valid_groups = []
+    skipped_groups = []
+    negative_reason_markers = (
+        "不合并", "不应合并", "无需合并", "不需要合并",
+        "概念不同", "不同概念", "名称不同", "可能指代不同",
+        "没有明确同义", "无明确同义", "没有同义关系",
+    )
+
+    for idx, raw_group in enumerate(raw_groups, start=1):
+        if not isinstance(raw_group, dict):
+            skipped_groups.append({"index": idx, "reason": "group 不是对象"})
+            continue
+        node_ids = raw_group.get("node_ids", raw_group.get("nodes", []))
+        if not isinstance(node_ids, list):
+            skipped_groups.append({"index": idx, "reason": "node_ids 不是数组"})
+            continue
+
+        deduped_ids = []
+        for node_id in node_ids:
+            node_id = str(node_id)
+            if node_id not in deduped_ids:
+                deduped_ids.append(node_id)
+
+        missing_ids = [node_id for node_id in deduped_ids if node_id not in node_by_id]
+        if missing_ids:
+            skipped_groups.append({
+                "index": idx,
+                "reason": "包含不存在节点",
+                "node_ids": deduped_ids,
+                "missing_node_ids": missing_ids,
+            })
+            continue
+        if len(deduped_ids) < 2:
+            skipped_groups.append({"index": idx, "reason": "少于 2 个节点", "node_ids": deduped_ids})
+            continue
+        if any(node_id in used_node_ids for node_id in deduped_ids):
+            skipped_groups.append({"index": idx, "reason": "节点已出现在其他合并组", "node_ids": deduped_ids})
+            continue
+
+        labels = {node_by_id[node_id].get("label", "Entity") for node_id in deduped_ids}
+        if len(labels) > 1 and not allow_cross_label:
+            skipped_groups.append({"index": idx, "reason": "跨实体类型合并被拒绝", "node_ids": deduped_ids})
+            continue
+
+        raw_reason = raw_group.get("reason")
+        reason = "" if raw_reason is None else str(raw_reason).strip()
+        if any(marker in reason for marker in negative_reason_markers):
+            skipped_groups.append({
+                "index": idx,
+                "reason": "LLM 理由明确表示这些节点不应合并",
+                "node_ids": deduped_ids,
+            })
+            continue
+
+        used_node_ids.update(deduped_ids)
+        valid_groups.append({
+            "node_ids": deduped_ids,
+            "reason": reason,
+        })
+
+    return valid_groups, skipped_groups
+
+
+def merge_graph_data_with_groups(graph, groups):
+    """Merge graph nodes using validated LLM-proposed groups."""
+    group_by_node_id = {}
+    group_meta_by_key = {}
+    for group_idx, group in enumerate(groups):
+        group_key = f"group_{group_idx}"
+        group_meta_by_key[group_key] = group
+        for node_id in group["node_ids"]:
+            group_by_node_id[node_id] = group_key
+
+    merged_nodes = {}
+    node_key_by_id = {}
+
+    for node in graph.get("nodes", []):
+        node_id = node["id"]
+        group_key = group_by_node_id.get(node_id)
+        node_key = group_key or f"node:{node_id}"
+        node_key_by_id[node_id] = node_key
+
+        if node_key not in merged_nodes:
+            if group_key:
+                representative_id = group_meta_by_key[group_key]["node_ids"][0]
+                merged_id = representative_id
+            else:
+                merged_id = node_id
+            merged_nodes[node_key] = {
+                "id": merged_id,
+                "label": node.get("label", "Entity"),
+                "name": node.get("name", node_id),
+                "properties": dict(node.get("properties", {})),
+            }
+            merged_nodes[node_key]["properties"].setdefault("merged_from", [])
+        else:
+            existing = merged_nodes[node_key]
+            existing["name"] = choose_node_name(existing.get("name"), node.get("name", node_id))
+            existing["properties"].update(node.get("properties", {}))
+
+        merged_from = merged_nodes[node_key]["properties"].setdefault("merged_from", [])
+        if node_id not in merged_from:
+            merged_from.append(node_id)
+        if group_key and group_meta_by_key[group_key].get("reason"):
+            merged_nodes[node_key]["properties"]["llm_merge_reason"] = group_meta_by_key[group_key]["reason"]
+
+    # The first node id in each reviewed group is the user-selected
+    # representative. Ensure all of its identity fields and conflicting
+    # properties win regardless of the original graph traversal order.
+    source_node_by_id = {node["id"]: node for node in graph.get("nodes", [])}
+    for group_key, group in group_meta_by_key.items():
+        representative_id = group["node_ids"][0]
+        representative = source_node_by_id[representative_id]
+        merged_node = merged_nodes[group_key]
+        merged_from = merged_node["properties"].get("merged_from", [])
+        merge_reason = merged_node["properties"].get("llm_merge_reason")
+        merged_node.update({
+            "id": representative_id,
+            "label": representative.get("label", "Entity"),
+            "name": representative.get("name", representative_id),
+        })
+        merged_node["properties"].update(representative.get("properties", {}))
+        merged_node["properties"]["merged_from"] = merged_from
+        if merge_reason:
+            merged_node["properties"]["llm_merge_reason"] = merge_reason
+
+    merged_edges = {}
+    for edge in graph.get("edges", []):
+        source_key = node_key_by_id.get(edge["source"])
+        target_key = node_key_by_id.get(edge["target"])
+        if not source_key or not target_key or source_key == target_key:
+            continue
+        props = dict(edge.get("properties", {}))
+        edge_key = (
+            merged_nodes[source_key]["id"],
+            merged_nodes[target_key]["id"],
+            edge["type"],
+            json.dumps(props, ensure_ascii=False, sort_keys=True),
+        )
+        if edge_key not in merged_edges:
+            merged_edges[edge_key] = {
+                "source": merged_nodes[source_key]["id"],
+                "target": merged_nodes[target_key]["id"],
+                "type": edge["type"],
+                "properties": props,
+            }
+
+    return normalize_graph_data({
+        "nodes": list(merged_nodes.values()),
+        "edges": list(merged_edges.values()),
+    })
+
+
+def split_text_chunks(text, chunk_chars=5000, overlap_chars=300, max_chunks=12):
+    """Split long text for LLM extraction while keeping a small overlap between chunks."""
+    if chunk_chars <= 0:
+        raise ValueError("chunk_chars must be greater than 0")
+    if overlap_chars < 0:
+        raise ValueError("overlap_chars must be greater than or equal to 0")
+    if overlap_chars >= chunk_chars:
+        raise ValueError("overlap_chars must be smaller than chunk_chars")
+    if max_chunks <= 0:
+        raise ValueError("max_chunks must be greater than 0")
+    if len(text) <= chunk_chars:
+        return [text]
+
+    chunks = []
+    start = 0
+    while start < len(text) and len(chunks) < max_chunks:
+        end = min(start + chunk_chars, len(text))
+        chunks.append(text[start:end])
+        if end >= len(text):
+            break
+        start = end - overlap_chars
+    return chunks
+
+
+def strip_json_markdown(content):
+    """Remove optional markdown fences around a JSON response."""
+    content = (content or "").strip()
+    if "```json" in content:
+        return content.split("```json", 1)[1].split("```", 1)[0].strip()
+    if "```" in content:
+        return content.split("```", 1)[1].split("```", 1)[0].strip()
+    return content
+
+
+def load_graph_json(content, drop_invalid_edges=False):
+    """Parse and normalize graph JSON returned by the LLM."""
+    content = strip_json_markdown(content)
+    if not content:
+        raise JsonParseError("AI 返回内容为空，请重试或调整提示词", content)
+
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError as e:
+        raise JsonParseError(f"AI 返回内容不是合法 JSON：{e.msg}", content) from e
+    return normalize_graph_data(data, drop_invalid_edges=drop_invalid_edges)
+
+
+def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
+    """Build extraction prompts for graph JSON."""
+    schema_instruction = "未提供额外图谱定义，请优先使用系统提示中的焊接缺陷检测知识图谱类型。"
+    if schema_def and schema_def.strip():
+        schema_instruction = f"""
+用户提供了以下图谱定义说明，请严格按照该定义提取实体和关系：
+---
+{schema_def}
+---
+"""
+
+    system_prompt = f"""你是焊接缺陷检测知识图谱构建专家。请从用户文本中抽取实体和关系，并严格返回 JSON，不要输出解释性文字。
+
+实体类型优先使用：
+- WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
+- Sample：一次焊接样本或实验样本。
+- ImageData：焊点图片、缺陷图片或视觉检测数据。
+- VoltageSignal：200ms 电压波形或电压特征。
+- CurrentSignal：200ms 电流波形或电流特征。
+- SoundSignal：200ms 声音波形或声学特征。
+- DetectionMethod：图像检测、时序信号分析、多模态融合、深度学习分类等方法。
+- ProcessFactor：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素。
+- Feature：缺陷图像表现、波形异常、频谱特征或统计特征。
+
+关系类型优先使用：
+- BELONGS_TO：样本属于某类缺陷。
+- HAS_IMAGE：样本包含图片数据。
+- HAS_SIGNAL：样本包含波形数据。
+- HAS_FEATURE：缺陷或数据具有某种特征。
+- MAY_CAUSE：工艺因素可能导致缺陷。
+- CAN_DETECT：检测方法可以检测缺陷或特征。
+- USES_MODALITY：检测方法使用图片、电压、电流或声音等模态。
+
+输出 JSON 格式：
+{{
+  "nodes": [
+    {{"id": "defect_porosity", "label": "WeldingDefect", "name": "气孔", "properties": {{"description": "熔池气体未及时逸出形成的孔洞"}}}},
+    {{"id": "method_audio_anomaly_detection", "label": "DetectionMethod", "name": "音频异常检测", "properties": {{}}}}
+  ],
+  "edges": [
+    {{"source": "method_audio_anomaly_detection", "target": "defect_porosity", "type": "CAN_DETECT", "properties": {{}}}}
+  ]
+}}
+
+抽取要求：
+1. 只返回一个合法 JSON 对象，不能使用 markdown 代码块。
+2. 节点 id 使用英文小写和下划线，保证唯一。
+3. 每个节点必须包含 id、label、name、properties。
+4. 每条关系必须包含 source、target、type、properties。
+5. 不要人为限制实体和关系数量；在输入文本支持的范围内尽量完整抽取重要实体、特征和关系。
+6. properties 中的 description 应简洁，不要复制长段原文。
+7. 如果文本中出现图片路径、波形路径、采样窗口、采样率、缺陷标签，请写入 properties。
+8. 如果文本只描述理论知识，也要抽取缺陷、特征、工艺因素和检测方法。
+9. 不要只抽取“焊接缺陷”“检测方法”这类高层概念；优先抽取文本中的具体缺陷名称、具体检测方法、具体传感器/模态、具体特征指标和异常表现。
+10. Feature 是重要实体类型，图像表现、波形异常、频谱特征、统计指标、异常分数、AUC、阈值规则等都应优先作为 Feature 节点。
+11. 不要编造输入文本之外的具体实验数值。
+12. 关系的 source 和 target 必须引用 nodes 中已经声明的节点 id。"""
+
+    repair_section = ""
+    if repair_instruction:
+        repair_section = f"""
+
+额外修复要求：
+{repair_instruction}
+"""
+
+    user_prompt = f"""{schema_instruction}
+{repair_section}
+
+以下是需要分析的文本：
+---
+{text}
+---
+
+请提取实体和关系，返回 JSON。"""
+    return system_prompt, user_prompt
+
+
+def build_json_repair_prompts(content, error_message):
+    """Build prompts to repair malformed JSON without re-extracting knowledge."""
+    system_prompt = """你是 JSON 修复器。请只修复输入中的 JSON，使其成为合法的知识图谱 JSON 对象，不要新增输入中没有的知识。
+
+返回格式必须为：
+{
+  "nodes": [],
+  "edges": []
+}
+
+节点必须包含 id、label、name、properties。
+关系必须包含 source、target、type、properties。"""
+
+    user_prompt = f"""以下 JSON 无法被系统解析或校验。
+错误信息：
+{error_message}
+
+原始内容：
+---
+{content}
+---
+
+请返回修复后的合法 JSON。"""
+    return system_prompt, user_prompt
+
+
+def request_json_repair(client, model, content, error_message):
+    """Ask the LLM to repair malformed graph JSON once."""
+    system_prompt, user_prompt = build_json_repair_prompts(content, error_message)
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0,
+        max_tokens=int(os.getenv("LLM_REPAIR_MAX_TOKENS", "8000")),
+        response_format={"type": "json_object"},
+    )
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise LLMTruncatedError("AI 修复 JSON 返回内容被截断")
+    return choice.message.content
+
+
+def request_graph_extraction(client, model, text, schema_def=None, repair_instruction=None):
+    """Ask the LLM for graph JSON once."""
+    system_prompt, user_prompt = build_extraction_prompts(
+        text,
+        schema_def,
+        repair_instruction=repair_instruction,
+    )
+    max_tokens = int(os.getenv("LLM_MAX_TOKENS", "12000"))
+
+    response = client.chat.completions.create(
+        model=model,
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.1,
+        max_tokens=max_tokens,
+        response_format={"type": "json_object"},
+    )
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise LLMTruncatedError("AI 返回内容被截断，请减少输入内容或重试")
+    return choice.message.content
+
+
+def extract_entities_single_pass(text, schema_def=None, client=None, model=None, llm_config=None):
+    """Extract one bounded text window with error-specific recovery."""
+    max_chars = 5000
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n...(truncated)"
+
+    try:
+        if model is None:
+            _, _, model = get_llm_config(llm_config)
+        if client is None:
+            client = get_openai_client(llm_config)
+        try:
+            content = request_graph_extraction(client, model, text, schema_def)
+            return load_graph_json(content)
+        except JsonParseError as parse_error:
+            print(f"LLM extraction repairing JSON: {parse_error}")
+            repaired = request_json_repair(client, model, parse_error.content, str(parse_error))
+            return load_graph_json(repaired)
+        except GraphValidationError as validation_error:
+            if validation_error.code == "missing_edge_node":
+                print(f"LLM extraction dropping invalid edges: {validation_error}")
+                return load_graph_json(content, drop_invalid_edges=True)
+            print(f"LLM extraction retrying with validation guidance: {validation_error}")
+            repaired_content = request_graph_extraction(
+                client,
+                model,
+                text,
+                schema_def,
+                repair_instruction=(
+                    f"上一次返回校验失败：{validation_error}。"
+                    "请重新抽取，并确保所有节点字段完整、properties 为对象、"
+                    "每条关系的 source/target 都在 nodes 中声明。"
+                ),
+            )
+            return load_graph_json(repaired_content)
+        except LLMTruncatedError as truncated_error:
+            print(f"LLM extraction retrying with shorter input: {truncated_error}")
+            shorter_text = text[:3000] + ("\n...(truncated)" if len(text) > 3000 else "")
+            content = request_graph_extraction(
+                client,
+                model,
+                shorter_text,
+                schema_def,
+                repair_instruction="上一次输出被截断。请保持 JSON 完整，properties 简洁，优先保留文本中最明确的信息。",
+            )
+            return load_graph_json(content)
+    except Exception as e:
+        print(f"LLM extraction error: {e}")
+        traceback.print_exc()
+        raise RuntimeError(f"AI 抽取失败：{e}") from e
+
+
+def extract_entities_with_llm(text, schema_def=None, llm_config=None):
+    """Use LLM to extract entities and relationships from text."""
+    chunk_chars = int(os.getenv("LLM_CHUNK_CHARS", "5000"))
+    overlap_chars = int(os.getenv("LLM_CHUNK_OVERLAP_CHARS", "300"))
+    max_chunks = int(os.getenv("LLM_MAX_CHUNKS", "12"))
+    chunk_concurrency = int(os.getenv("LLM_CHUNK_CONCURRENCY", "3"))
+
+    if len(text) <= chunk_chars:
+        graph = extract_entities_single_pass(text, schema_def, llm_config=llm_config)
+        return remap_graph_node_ids(graph)
+
+    chunks = split_text_chunks(
+        text,
+        chunk_chars=chunk_chars,
+        overlap_chars=overlap_chars,
+        max_chunks=max_chunks,
+    )
+    _, _, model = get_llm_config(llm_config)
+    chunk_concurrency = max(1, min(chunk_concurrency, len(chunks)))
+
+    def extract_chunk(idx, chunk):
+        chunk_text = f"[文档分块 {idx}/{len(chunks)}]\n{chunk}"
+        try:
+            return idx, extract_entities_single_pass(
+                chunk_text,
+                schema_def,
+                None,
+                model,
+                llm_config=llm_config,
+            )
+        except Exception as e:
+            raise RuntimeError(f"分块 {idx}/{len(chunks)} 抽取失败：{e}") from e
+
+    graphs_by_idx = {}
+    with ThreadPoolExecutor(max_workers=chunk_concurrency) as executor:
+        futures = [
+            executor.submit(extract_chunk, idx, chunk)
+            for idx, chunk in enumerate(chunks, start=1)
+        ]
+        for future in as_completed(futures):
+            idx, graph = future.result()
+            graphs_by_idx[idx] = graph
+
+    graphs = [graphs_by_idx[idx] for idx in sorted(graphs_by_idx)]
+    return remap_graph_node_ids(merge_graph_data(graphs))
+
+
+# ── Neo4j Graph Operations ─────────────────────────────
+def clear_project_graph(project_id):
+    """Remove all nodes/edges for a project."""
+    run_cypher(
+        "MATCH (n {project_id: $pid}) DETACH DELETE n",
+        {"pid": project_id}
+    )
+
+
+def insert_graph_data(project_id, graph_data):
+    """Insert nodes and edges into Neo4j."""
+    nodes = graph_data.get("nodes", [])
+    edges = graph_data.get("edges", [])
+
+    for node in nodes:
+        props = node.get("properties", {})
+        props["project_id"] = project_id
+        props["node_id"] = node["id"]
+        props["name"] = node.get("name", node["id"])
+        label = node.get("label", "Entity").replace(" ", "_")
+        # Sanitize label
+        label = "".join(c for c in label if c.isalnum() or c == "_") or "Entity"
+        query = f"MERGE (n:`{label}` {{node_id: $node_id, project_id: $project_id}}) SET n += $props"
+        run_cypher(query, {"node_id": node["id"], "project_id": project_id, "props": props})
+
+    for edge in edges:
+        rel_type = edge.get("type", "RELATED_TO").replace(" ", "_")
+        rel_type = "".join(c for c in rel_type if c.isalnum() or c == "_") or "RELATED_TO"
+        props = edge.get("properties", {})
+        props["project_id"] = project_id
+        query = f"""
+            MATCH (a {{node_id: $source, project_id: $pid}})
+            MATCH (b {{node_id: $target, project_id: $pid}})
+            MERGE (a)-[r:`{rel_type}` {{project_id: $pid}}]->(b)
+            SET r += $props
+        """
+        run_cypher(query, {
+            "source": edge["source"],
+            "target": edge["target"],
+            "pid": project_id,
+            "props": props,
+        })
+
+    return len(nodes), len(edges)
+
+
+def merge_project_graph(project_id):
+    """Merge duplicate nodes in an existing project graph and rewrite the graph."""
+    current_graph = get_graph_data(project_id)
+    before_node_count = len(current_graph.get("nodes", []))
+    before_edge_count = len(current_graph.get("edges", []))
+    merged_graph = merge_graph_data([current_graph])
+    after_node_count = len(merged_graph.get("nodes", []))
+    after_edge_count = len(merged_graph.get("edges", []))
+
+    clear_project_graph(project_id)
+    insert_graph_data(project_id, merged_graph)
+
+    return {
+        "before_node_count": before_node_count,
+        "after_node_count": after_node_count,
+        "merged_node_count": before_node_count - after_node_count,
+        "before_edge_count": before_edge_count,
+        "after_edge_count": after_edge_count,
+        "removed_edge_count": before_edge_count - after_edge_count,
+        "status": "merged",
+    }
+
+
+def preview_project_graph_merge_with_llm(project_id, llm_config=None):
+    """Return validated LLM suggestions for review without changing Neo4j."""
+    current_graph = get_graph_data(project_id)
+    before_node_count = len(current_graph.get("nodes", []))
+    before_edge_count = len(current_graph.get("edges", []))
+    _, _, model = get_llm_config(llm_config)
+    client = get_openai_client(llm_config)
+
+    try:
+        content = request_llm_node_merge_groups(client, model, current_graph)
+        groups, skipped_groups = load_llm_merge_groups(content, current_graph)
+    except Exception as e:
+        print(f"LLM node merge error: {e}")
+        traceback.print_exc()
+        raise RuntimeError(f"AI 节点融合失败：{e}") from e
+
+    node_by_id = {node["id"]: node for node in current_graph.get("nodes", [])}
+    review_id = str(uuid.uuid4())
+    review_groups = [
+        {
+            "node_ids": group["node_ids"],
+            "reason": group.get("reason", ""),
+            "nodes": [
+                {"id": node_id, "label": node_by_id[node_id].get("label", "Entity"),
+                 "name": node_by_id[node_id].get("name", node_id)}
+                for node_id in group["node_ids"]
+            ],
+        }
+        for group in groups
+    ]
+    db = get_db()
+    db.execute(
+        "INSERT INTO merge_reviews (id, project_id, groups_json, status, created_at) VALUES (?,?,?,?,?)",
+        (review_id, project_id, json.dumps(groups, ensure_ascii=False), "pending", datetime.utcnow().isoformat()),
+    )
+    db.commit()
+    db.close()
+
+    return {
+        "review_id": review_id,
+        "before_node_count": before_node_count,
+        "before_edge_count": before_edge_count,
+        "groups": review_groups,
+        "suggested_group_count": len(groups),
+        "skipped_group_count": len(skipped_groups),
+        "skipped_groups": skipped_groups,
+        "status": "awaiting_review",
+    }
+
+
+def confirm_project_graph_merge(project_id, review_id, requested_groups):
+    """Validate a reviewed subset against both the preview and current project graph."""
+    db = get_db()
+    review = db.execute(
+        "SELECT groups_json, status FROM merge_reviews WHERE id=? AND project_id=?",
+        (review_id, project_id),
+    ).fetchone()
+    if not review:
+        db.close()
+        raise LookupError("合并审核记录不存在")
+    if review["status"] != "pending":
+        db.close()
+        raise RuntimeError("该合并审核结果已确认或当前不可确认")
+    original_groups = json.loads(review["groups_json"])
+
+    if not isinstance(requested_groups, list):
+        db.close()
+        raise GraphValidationError("invalid_merge_groups", "groups 必须是数组")
+    allowed_groups = [set(group["node_ids"]) for group in original_groups]
+    sanitized = []
+    for raw_group in requested_groups:
+        if not isinstance(raw_group, dict) or not isinstance(raw_group.get("node_ids"), list):
+            db.close()
+            raise GraphValidationError("invalid_merge_group", "每个合并组必须包含 node_ids 数组")
+        node_ids = list(dict.fromkeys(str(node_id) for node_id in raw_group["node_ids"]))
+        if len(node_ids) < 2:
+            db.close()
+            raise GraphValidationError("invalid_merge_group", "每个合并组至少需要 2 个节点")
+        matches = [idx for idx, allowed in enumerate(allowed_groups) if set(node_ids) <= allowed]
+        if len(matches) != 1:
+            db.close()
+            raise GraphValidationError("tampered_merge_group", "合并组不是原始审核建议的有效子集")
+        original = original_groups[matches[0]]
+        sanitized.append({"node_ids": node_ids, "reason": original.get("reason", "")})
+
+    current_graph = get_graph_data(project_id)
+    # Re-run all safety checks against current project data, including existence,
+    # same-label enforcement, and duplicate membership across groups.
+    validated, skipped = load_llm_merge_groups(
+        json.dumps({"groups": sanitized}, ensure_ascii=False), current_graph
+    )
+    if skipped or len(validated) != len(sanitized):
+        db.close()
+        detail = skipped[0]["reason"] if skipped else "审核数据无效"
+        raise GraphValidationError("unsafe_merge_groups", f"确认阶段安全校验失败：{detail}")
+
+    claimed = db.execute(
+        "UPDATE merge_reviews SET status='processing' WHERE id=? AND project_id=? AND status='pending'",
+        (review_id, project_id),
+    ).rowcount
+    db.commit()
+    db.close()
+    if claimed != 1:
+        raise RuntimeError("该合并审核结果已确认或当前不可确认")
+
+    before_node_count = len(current_graph.get("nodes", []))
+    before_edge_count = len(current_graph.get("edges", []))
+    merged_graph = merge_graph_data_with_groups(current_graph, validated)
+    try:
+        if validated:
+            clear_project_graph(project_id)
+            insert_graph_data(project_id, merged_graph)
+    except Exception:
+        db = get_db()
+        db.execute("UPDATE merge_reviews SET status='pending' WHERE id=? AND status='processing'", (review_id,))
+        db.commit()
+        db.close()
+        raise
+
+    db = get_db()
+    db.execute(
+        "UPDATE merge_reviews SET status='confirmed', confirmed_at=? WHERE id=? AND status='processing'",
+        (datetime.utcnow().isoformat(), review_id),
+    )
+    db.commit()
+    db.close()
+    after_node_count = len(merged_graph.get("nodes", []))
+    after_edge_count = len(merged_graph.get("edges", []))
+    return {
+        "review_id": review_id, "before_node_count": before_node_count,
+        "after_node_count": after_node_count, "merged_node_count": before_node_count - after_node_count,
+        "before_edge_count": before_edge_count, "after_edge_count": after_edge_count,
+        "removed_edge_count": before_edge_count - after_edge_count,
+        "merged_group_count": len(validated), "status": "merged",
+    }
+
+
+def get_graph_data(project_id):
+    """Retrieve all nodes and edges for a project from Neo4j."""
+    # Get nodes
+    node_records = run_cypher(
+        "MATCH (n {project_id: $pid}) RETURN n, labels(n) as labels",
+        {"pid": project_id}
+    )
+    nodes = []
+    node_ids = set()
+    for rec in node_records:
+        n = dict(rec["n"])
+        labels = rec["labels"]
+        node_id = n.get("node_id", str(uuid.uuid4()))
+        if node_id in node_ids:
+            continue
+        node_ids.add(node_id)
+        label = labels[0] if labels else "Entity"
+        nodes.append({
+            "id": node_id,
+            "name": n.get("name", node_id),
+            "label": label,
+            "properties": {k: v for k, v in n.items() if k not in ("node_id", "project_id", "name")}
+        })
+
+    # Get edges
+    edge_records = run_cypher(
+        """MATCH (a {project_id: $pid})-[r]->(b {project_id: $pid})
+           RETURN a.node_id as source, b.node_id as target, type(r) as rel_type, properties(r) as props""",
+        {"pid": project_id}
+    )
+    edges = []
+    for rec in edge_records:
+        props = rec.get("props", {})
+        if props:
+            props = {k: v for k, v in props.items() if k != "project_id"}
+        edges.append({
+            "source": rec["source"],
+            "target": rec["target"],
+            "type": rec["rel_type"],
+            "properties": props,
+        })
+
+    return {"nodes": nodes, "edges": edges}
+
+
+def ensure_project_exists(project_id):
+    db = get_db()
+    exists = db.execute("SELECT 1 FROM projects WHERE id=?", (project_id,)).fetchone()
+    db.close()
+    if not exists:
+        raise LookupError("Project not found")
+
+
+def graph_counts(project_id):
+    data = get_graph_data(project_id)
+    return {"node_count": len(data["nodes"]), "edge_count": len(data["edges"])}
+
+
+def create_graph_node(project_id, payload):
+    ensure_project_exists(project_id)
+    name = str(payload.get("name", "")).strip()
+    if not name:
+        raise GraphValidationError("missing_node_fields", "节点 name 不能为空")
+    label = sanitize_graph_identifier(payload.get("label"), "label")
+    properties = validate_editable_properties(
+        payload.get("properties", {}), {"project_id", "node_id", "name"}
+    )
+    node_id = generate_node_id()
+    stored = {**properties, "project_id": project_id, "node_id": node_id, "name": name}
+    run_cypher(
+        f"CREATE (n:`{label}`) SET n = $properties",
+        {"properties": stored},
+    )
+    return {"node": {"id": node_id, "name": name, "label": label, "properties": properties}, **graph_counts(project_id)}
+
+
+def update_graph_node(project_id, node_id, payload):
+    ensure_project_exists(project_id)
+    if "id" in payload and str(payload["id"]).strip() != node_id:
+        raise GraphValidationError("immutable_node_id", "节点 ID 创建后不可修改")
+    name = str(payload.get("name", "")).strip()
+    if not name:
+        raise GraphValidationError("missing_node_name", "节点 name 不能为空")
+    label = sanitize_graph_identifier(payload.get("label"), "label")
+    properties = validate_editable_properties(
+        payload.get("properties", {}), {"project_id", "node_id", "name"}
+    )
+    records = run_cypher(
+        "MATCH (n {project_id: $pid, node_id: $node_id}) RETURN labels(n) AS labels",
+        {"pid": project_id, "node_id": node_id},
+    )
+    if not records:
+        raise LookupError("节点不存在")
+    old_labels = [sanitize_graph_identifier(item, "label") for item in records[0]["labels"]]
+    remove_clause = " ".join(f"REMOVE n:`{old}`" for old in old_labels if old != label)
+    stored = {**properties, "project_id": project_id, "node_id": node_id, "name": name}
+    run_cypher(
+        f"MATCH (n {{project_id: $pid, node_id: $node_id}}) SET n = $properties SET n:`{label}` {remove_clause}",
+        {"pid": project_id, "node_id": node_id, "properties": stored},
+    )
+    return {"node": {"id": node_id, "name": name, "label": label, "properties": properties}, **graph_counts(project_id)}
+
+
+def delete_graph_node(project_id, node_id):
+    ensure_project_exists(project_id)
+    records = run_cypher(
+        "MATCH (n {project_id: $pid, node_id: $node_id}) "
+        "OPTIONAL MATCH (n)-[r]-() RETURN n IS NOT NULL AS exists, count(r) AS relationship_count",
+        {"pid": project_id, "node_id": node_id},
+    )
+    if not records or not records[0]["exists"]:
+        raise LookupError("节点不存在")
+    relationship_count = records[0]["relationship_count"]
+    run_cypher(
+        "MATCH (n {project_id: $pid, node_id: $node_id}) DETACH DELETE n",
+        {"pid": project_id, "node_id": node_id},
+    )
+    return {"deleted_node_id": node_id, "deleted_relationship_count": relationship_count, **graph_counts(project_id)}
+
+
+def validate_relationship_identity(identity, prefix=""):
+    if not isinstance(identity, dict):
+        raise GraphValidationError("invalid_relationship", f"{prefix or 'relationship'} 必须是对象")
+    source = str(identity.get("source", "")).strip()
+    target = str(identity.get("target", "")).strip()
+    rel_type = sanitize_graph_identifier(identity.get("type"), f"{prefix}type".strip())
+    if not source or not target:
+        raise GraphValidationError("missing_relationship_nodes", "关系 source 和 target 不能为空")
+    return source, target, rel_type
+
+
+def ensure_relationship_nodes(project_id, source, target):
+    records = run_cypher(
+        "MATCH (n {project_id: $pid}) WHERE n.node_id IN [$source, $target] "
+        "RETURN collect(DISTINCT n.node_id) AS ids",
+        {"pid": project_id, "source": source, "target": target},
+    )
+    found = set(records[0]["ids"] if records else [])
+    missing = [node_id for node_id in (source, target) if node_id not in found]
+    if missing:
+        raise GraphValidationError("missing_relationship_node", f"关系节点不存在：{', '.join(missing)}")
+
+
+def relationship_exists(project_id, source, target, rel_type):
+    records = run_cypher(
+        f"MATCH (a {{project_id: $pid, node_id: $source}})-[r:`{rel_type}` {{project_id: $pid}}]->"
+        "(b {project_id: $pid, node_id: $target}) RETURN count(r) AS count",
+        {"pid": project_id, "source": source, "target": target},
+    )
+    return bool(records[0]["count"])
+
+
+def create_graph_relationship(project_id, payload):
+    ensure_project_exists(project_id)
+    source, target, rel_type = validate_relationship_identity(payload)
+    properties = validate_editable_properties(payload.get("properties", {}), {"project_id"})
+    ensure_relationship_nodes(project_id, source, target)
+    if relationship_exists(project_id, source, target, rel_type):
+        raise FileExistsError("相同起点、终点和类型的关系已存在")
+    run_cypher(
+        f"MATCH (a {{project_id: $pid, node_id: $source}}), (b {{project_id: $pid, node_id: $target}}) "
+        f"CREATE (a)-[r:`{rel_type}`]->(b) SET r = $properties",
+        {"pid": project_id, "source": source, "target": target,
+         "properties": {**properties, "project_id": project_id}},
+    )
+    return {"relationship": {"source": source, "target": target, "type": rel_type, "properties": properties}, **graph_counts(project_id)}
+
+
+def update_graph_relationship(project_id, payload):
+    ensure_project_exists(project_id)
+    old_source, old_target, old_type = validate_relationship_identity(payload.get("original"), "original ")
+    relationship = payload.get("relationship")
+    new_source, new_target, new_type = validate_relationship_identity(relationship, "relationship ")
+    properties = validate_editable_properties(relationship.get("properties", {}), {"project_id"})
+    if not relationship_exists(project_id, old_source, old_target, old_type):
+        raise LookupError("关系不存在")
+    ensure_relationship_nodes(project_id, new_source, new_target)
+    changed_identity = (old_source, old_target, old_type) != (new_source, new_target, new_type)
+    if changed_identity and relationship_exists(project_id, new_source, new_target, new_type):
+        raise FileExistsError("目标关系已存在")
+    run_cypher(
+        f"MATCH (old_source {{project_id: $pid, node_id: $old_source}})-[old:`{old_type}` {{project_id: $pid}}]->"
+        "(old_target {project_id: $pid, node_id: $old_target}) "
+        "MATCH (new_source {project_id: $pid, node_id: $new_source}), "
+        "(new_target {project_id: $pid, node_id: $new_target}) "
+        f"DELETE old CREATE (new_source)-[r:`{new_type}`]->(new_target) SET r = $properties",
+        {"pid": project_id, "old_source": old_source, "old_target": old_target,
+         "new_source": new_source, "new_target": new_target,
+         "properties": {**properties, "project_id": project_id}},
+    )
+    return {"relationship": {"source": new_source, "target": new_target, "type": new_type, "properties": properties}, **graph_counts(project_id)}
+
+
+def delete_graph_relationship(project_id, payload):
+    ensure_project_exists(project_id)
+    source, target, rel_type = validate_relationship_identity(payload)
+    if not relationship_exists(project_id, source, target, rel_type):
+        raise LookupError("关系不存在")
+    run_cypher(
+        f"MATCH (a {{project_id: $pid, node_id: $source}})-[r:`{rel_type}` {{project_id: $pid}}]->"
+        "(b {project_id: $pid, node_id: $target}) DELETE r",
+        {"pid": project_id, "source": source, "target": target},
+    )
+    return {"deleted_relationship": {"source": source, "target": target, "type": rel_type}, **graph_counts(project_id)}
+
+
+# ── API Routes ──────────────────────────────────────────
+
+@app.route("/api/health", methods=["GET"])
+def health():
+    try:
+        run_cypher("RETURN 1")
+        neo4j_ok = True
+    except Exception:
+        neo4j_ok = False
+    status_code = 200 if neo4j_ok else 503
+    return jsonify({"status": "ok" if neo4j_ok else "degraded", "neo4j": neo4j_ok}), status_code
+
+
+# ─ Projects ─
+@app.route("/api/projects", methods=["GET"])
+def list_projects():
+    db = get_db()
+    rows = db.execute("SELECT * FROM projects ORDER BY created_at DESC").fetchall()
+    db.close()
+    return jsonify([dict(r) for r in rows])
+
+
+@app.route("/api/projects", methods=["POST"])
+def create_project():
+    data = request.json
+    pid = str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+    db = get_db()
+    db.execute(
+        "INSERT INTO projects (id, name, description, schema_def, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+        (pid, data.get("name", "未命名项目"), data.get("description", ""), data.get("schema_def", ""), now, now)
+    )
+    db.commit()
+    db.close()
+    return jsonify({"id": pid, "name": data.get("name"), "created_at": now})
+
+
+@app.route("/api/projects/<pid>", methods=["GET"])
+def get_project(pid):
+    db = get_db()
+    row = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    db.close()
+    if not row:
+        return jsonify({"error": "Project not found"}), 404
+    return jsonify(dict(row))
+
+
+@app.route("/api/projects/<pid>", methods=["PUT"])
+def update_project(pid):
+    data = request.json
+    now = datetime.utcnow().isoformat()
+    db = get_db()
+    db.execute(
+        "UPDATE projects SET name=?, description=?, schema_def=?, updated_at=? WHERE id=?",
+        (data.get("name"), data.get("description", ""), data.get("schema_def", ""), now, pid)
+    )
+    db.commit()
+    db.close()
+    return jsonify({"status": "updated"})
+
+
+@app.route("/api/projects/<pid>", methods=["DELETE"])
+def delete_project(pid):
+    clear_project_graph(pid)
+    db = get_db()
+    db.execute("DELETE FROM upload_history WHERE project_id=?", (pid,))
+    db.execute("DELETE FROM projects WHERE id=?", (pid,))
+    db.commit()
+    db.close()
+    return jsonify({"status": "deleted"})
+
+
+# ─ Upload & Extract ─
+@app.route("/api/projects/<pid>/upload", methods=["POST"])
+def upload_file(pid):
+    """Upload a file and return LLM-extracted graph data for human review."""
+    if "file" not in request.files:
+        return jsonify({"error": "No file provided"}), 400
+
+    f = request.files["file"]
+    schema_def = request.form.get("schema_def", "")
+    llm_config = {
+        key: value.strip()
+        for key, value in {
+            "api_key": request.form.get("llm_api_key", ""),
+            "base_url": request.form.get("llm_base_url", ""),
+            "model": request.form.get("llm_model", ""),
+        }.items()
+        if value and value.strip()
+    }
+
+    # If no schema_def in form, try to get from project
+    if not schema_def:
+        db = get_db()
+        row = db.execute("SELECT schema_def FROM projects WHERE id=?", (pid,)).fetchone()
+        db.close()
+        if row and row["schema_def"]:
+            schema_def = row["schema_def"]
+
+    filename = f.filename
+    ext = os.path.splitext(filename)[1].lower()
+    save_name = f"{uuid.uuid4()}{ext}"
+    save_path = os.path.join(UPLOAD_DIR, save_name)
+    f.save(save_path)
+
+    # Record upload
+    uid = str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
+    db = get_db()
+    db.execute(
+        "INSERT INTO upload_history (id, project_id, filename, file_type, status, created_at) VALUES (?,?,?,?,?,?)",
+        (uid, pid, filename, ext, "processing", now)
+    )
+    db.commit()
+    db.close()
+
+    try:
+        # Parse file
+        text = parse_file(save_path)
+        if not text.strip():
+            raise ValueError("File content is empty")
+
+        # Extract with LLM
+        graph_data = extract_entities_with_llm(text, schema_def, llm_config or None)
+
+        # Do not write to Neo4j until the user has reviewed the candidates.
+        node_count = len(graph_data.get("nodes", []))
+        edge_count = len(graph_data.get("edges", []))
+        db = get_db()
+        db.execute(
+            "UPDATE upload_history SET status='awaiting_review', node_count=?, edge_count=? WHERE id=?",
+            (node_count, edge_count, uid)
+        )
+        db.commit()
+        db.close()
+
+        return jsonify({
+            "upload_id": uid,
+            "filename": filename,
+            "node_count": node_count,
+            "edge_count": edge_count,
+            "status": "awaiting_review",
+            "graph_data": graph_data,
+        })
+    except Exception as e:
+        traceback.print_exc()
+        db = get_db()
+        db.execute("UPDATE upload_history SET status='error' WHERE id=?", (uid,))
+        db.commit()
+        db.close()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/projects/<pid>/uploads/<uid>/confirm", methods=["POST"])
+def confirm_upload(pid, uid):
+    """Validate and insert the subset of LLM candidates approved by a user."""
+    db = get_db()
+    upload = db.execute(
+        "SELECT id, status FROM upload_history WHERE id=? AND project_id=?",
+        (uid, pid),
+    ).fetchone()
+    db.close()
+    if not upload:
+        return jsonify({"error": "Upload not found"}), 404
+    if upload["status"] != "awaiting_review":
+        return jsonify({"error": "该上传记录已审核或当前不可审核"}), 409
+
+    try:
+        payload = request.get_json(silent=True) or {}
+        graph_data = normalize_graph_data(payload.get("graph_data"))
+        node_count, edge_count = insert_graph_data(pid, graph_data)
+
+        db = get_db()
+        db.execute(
+            "UPDATE upload_history SET status='done', node_count=?, edge_count=? WHERE id=? AND project_id=?",
+            (node_count, edge_count, uid, pid),
+        )
+        db.commit()
+        db.close()
+        return jsonify({
+            "upload_id": uid,
+            "node_count": node_count,
+            "edge_count": edge_count,
+            "status": "done",
+        })
+    except GraphValidationError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/projects/<pid>/uploads", methods=["GET"])
+def list_uploads(pid):
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM upload_history WHERE project_id=? ORDER BY created_at DESC", (pid,)
+    ).fetchall()
+    db.close()
+    return jsonify([dict(r) for r in rows])
+
+
+# ─ Graph Data ─
+@app.route("/api/projects/<pid>/graph", methods=["GET"])
+def get_project_graph(pid):
+    """Get graph data for rendering."""
+    data = get_graph_data(pid)
+    return jsonify(data)
+
+
+def graph_crud_response(operation):
+    try:
+        return jsonify(operation())
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except FileExistsError as e:
+        return jsonify({"error": str(e)}), 409
+    except GraphValidationError as e:
+        return jsonify({"error": str(e), "code": e.code}), 400
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/projects/<pid>/graph/nodes", methods=["POST"])
+def create_project_graph_node(pid):
+    payload = request.get_json(silent=True) or {}
+    return graph_crud_response(lambda: create_graph_node(pid, payload))
+
+
+@app.route("/api/projects/<pid>/graph/nodes/<path:node_id>", methods=["PUT"])
+def update_project_graph_node(pid, node_id):
+    payload = request.get_json(silent=True) or {}
+    return graph_crud_response(lambda: update_graph_node(pid, node_id, payload))
+
+
+@app.route("/api/projects/<pid>/graph/nodes/<path:node_id>", methods=["DELETE"])
+def delete_project_graph_node(pid, node_id):
+    return graph_crud_response(lambda: delete_graph_node(pid, node_id))
+
+
+@app.route("/api/projects/<pid>/graph/relationships", methods=["POST"])
+def create_project_graph_relationship(pid):
+    payload = request.get_json(silent=True) or {}
+    return graph_crud_response(lambda: create_graph_relationship(pid, payload))
+
+
+@app.route("/api/projects/<pid>/graph/relationships", methods=["PUT"])
+def update_project_graph_relationship(pid):
+    payload = request.get_json(silent=True) or {}
+    return graph_crud_response(lambda: update_graph_relationship(pid, payload))
+
+
+@app.route("/api/projects/<pid>/graph/relationships", methods=["DELETE"])
+def delete_project_graph_relationship(pid):
+    payload = request.get_json(silent=True) or {}
+    return graph_crud_response(lambda: delete_graph_relationship(pid, payload))
+
+
+@app.route("/api/projects/<pid>/graph/clear", methods=["POST"])
+def clear_graph(pid):
+    clear_project_graph(pid)
+    return jsonify({"status": "cleared"})
+
+
+@app.route("/api/projects/<pid>/graph/merge", methods=["POST"])
+def merge_graph(pid):
+    """Merge duplicate nodes in the current project graph."""
+    return jsonify(merge_project_graph(pid))
+
+
+@app.route("/api/projects/<pid>/graph/merge/llm/preview", methods=["POST"])
+def preview_graph_merge_with_llm(pid):
+    """Ask the LLM for duplicate-node suggestions without changing the graph."""
+    payload = request.get_json(silent=True) or {}
+    llm_config = {
+        key: str(value).strip()
+        for key, value in {
+            "api_key": payload.get("llm_api_key", payload.get("api_key", "")),
+            "base_url": payload.get("llm_base_url", payload.get("base_url", "")),
+            "model": payload.get("llm_model", payload.get("model", "")),
+        }.items()
+        if value and str(value).strip()
+    }
+    try:
+        return jsonify(preview_project_graph_merge_with_llm(pid, llm_config or None))
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/projects/<pid>/graph/merge/llm/<review_id>/confirm", methods=["POST"])
+def confirm_graph_merge_with_llm(pid, review_id):
+    """Execute the reviewed subset of a one-time merge preview."""
+    payload = request.get_json(silent=True) or {}
+    try:
+        return jsonify(confirm_project_graph_merge(pid, review_id, payload.get("groups")))
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except RuntimeError as e:
+        return jsonify({"error": str(e)}), 409
+    except GraphValidationError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/demo/welding", methods=["POST"])
+def init_welding_demo():
+    """Create the built-in welding project and load its offline demo graph."""
+    pid = ensure_demo_project()
+    clear_project_graph(pid)
+    node_count, edge_count = insert_graph_data(pid, remap_graph_node_ids(WELDING_DEMO_GRAPH))
+    return jsonify({
+        "project_id": pid,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "status": "ready",
+    })
+
+
+@app.route("/api/projects/<pid>/demo/merge", methods=["POST"])
+def load_merge_demo_into_project(pid):
+    """Replace the selected project's graph with a duplicate-node merge demo graph."""
+    db = get_db()
+    row = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    if not row:
+        db.close()
+        return jsonify({"error": "Project not found"}), 404
+
+    now = datetime.utcnow().isoformat()
+    db.execute(
+        "UPDATE projects SET schema_def=?, updated_at=? WHERE id=?",
+        (WELDING_SCHEMA_DEF, now, pid),
+    )
+    db.commit()
+    db.close()
+
+    clear_project_graph(pid)
+    node_count, edge_count = insert_graph_data(pid, remap_graph_node_ids(WELDING_MERGE_DEMO_GRAPH))
+    return jsonify({
+        "project_id": pid,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "status": "ready",
+    })
+
+
+@app.route("/api/projects/<pid>/demo/welding", methods=["POST"])
+def load_welding_demo_into_project(pid):
+    """Replace the selected project's graph with the welding demo graph."""
+    db = get_db()
+    row = db.execute("SELECT * FROM projects WHERE id=?", (pid,)).fetchone()
+    if not row:
+        db.close()
+        return jsonify({"error": "Project not found"}), 404
+
+    now = datetime.utcnow().isoformat()
+    db.execute(
+        "UPDATE projects SET schema_def=?, updated_at=? WHERE id=?",
+        (WELDING_SCHEMA_DEF, now, pid),
+    )
+    db.commit()
+    db.close()
+
+    clear_project_graph(pid)
+    node_count, edge_count = insert_graph_data(pid, remap_graph_node_ids(WELDING_DEMO_GRAPH))
+    return jsonify({
+        "project_id": pid,
+        "node_count": node_count,
+        "edge_count": edge_count,
+        "status": "ready",
+    })
+
+
+# ─ Stats ─
+@app.route("/api/projects/<pid>/stats", methods=["GET"])
+def get_project_stats(pid):
+    data = get_graph_data(pid)
+    label_counts = {}
+    for n in data["nodes"]:
+        lbl = n.get("label", "Unknown")
+        label_counts[lbl] = label_counts.get(lbl, 0) + 1
+    rel_counts = {}
+    for e in data["edges"]:
+        rt = e.get("type", "UNKNOWN")
+        rel_counts[rt] = rel_counts.get(rt, 0) + 1
+    return jsonify({
+        "node_count": len(data["nodes"]),
+        "edge_count": len(data["edges"]),
+        "label_distribution": label_counts,
+        "relation_distribution": rel_counts,
+    })
+
+
+# ── Main ────────────────────────────────────────────────
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=True)

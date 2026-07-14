@@ -1,0 +1,9 @@
+.venv
+__pycache__
+.pytest_cache
+tests
+knowledge.db
+knowledge.db-*
+uploads
+.DS_Store
+*.py[cod]

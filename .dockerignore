@@ -1,0 +1,17 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+**/.DS_Store
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+backend/.venv
+backend/knowledge.db
+backend/uploads
+exports
+frontend/kg-frontend/node_modules
+frontend/kg-frontend/dist
+tmp
+output

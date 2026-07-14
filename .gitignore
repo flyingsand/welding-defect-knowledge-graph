@@ -1,0 +1,51 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg
+*.egg-info/
+.venv/
+venv/
+backend/.venv/
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+dist/
+build/
+
+# Backend runtime data
+backend/knowledge.db
+backend/knowledge.db-*
+backend/uploads/
+exports/
+*.log
+
+# Node and frontend builds
+node_modules/
+frontend/kg-frontend/node_modules/
+frontend/kg-frontend/dist/
+frontend/kg-frontend/.vite/
+frontend/kg-frontend/package-lock.json
+npm-debug.log*
+pnpm-debug.log*
+
+# Generated and temporary output
+tmp/
+output/
+*.tmp
+*.bak
+
+# Editors and operating systems
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db

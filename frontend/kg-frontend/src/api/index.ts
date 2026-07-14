@@ -1,0 +1,77 @@
+import axios from 'axios'
+
+const api = axios.create({
+  baseURL: '/api',
+  timeout: 600000,
+})
+
+// ── Projects ──
+export const getProjects = () => api.get('/projects')
+export const createProject = (data: any) => api.post('/projects', data)
+export const getProject = (id: string) => api.get(`/projects/${id}`)
+export const updateProject = (id: string, data: any) => api.put(`/projects/${id}`, data)
+export const deleteProject = (id: string) => api.delete(`/projects/${id}`)
+
+// ── Upload ──
+export const uploadFile = (projectId: string, formData: FormData) =>
+  api.post(`/projects/${projectId}/upload`, formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  })
+
+export const confirmUpload = (projectId: string, uploadId: string, graphData: any) =>
+  api.post(`/projects/${projectId}/uploads/${uploadId}/confirm`, { graph_data: graphData })
+
+export const getUploads = (projectId: string) =>
+  api.get(`/projects/${projectId}/uploads`)
+
+// ── Graph ──
+export const getGraph = (projectId: string) =>
+  api.get(`/projects/${projectId}/graph`)
+
+export const createGraphNode = (projectId: string, data: any) =>
+  api.post(`/projects/${projectId}/graph/nodes`, data)
+
+export const updateGraphNode = (projectId: string, nodeId: string, data: any) =>
+  api.put(`/projects/${projectId}/graph/nodes/${encodeURIComponent(nodeId)}`, data)
+
+export const deleteGraphNode = (projectId: string, nodeId: string) =>
+  api.delete(`/projects/${projectId}/graph/nodes/${encodeURIComponent(nodeId)}`)
+
+export const createGraphRelationship = (projectId: string, data: any) =>
+  api.post(`/projects/${projectId}/graph/relationships`, data)
+
+export const updateGraphRelationship = (projectId: string, data: any) =>
+  api.put(`/projects/${projectId}/graph/relationships`, data)
+
+export const deleteGraphRelationship = (projectId: string, data: any) =>
+  api.delete(`/projects/${projectId}/graph/relationships`, { data })
+
+export const clearGraph = (projectId: string) =>
+  api.post(`/projects/${projectId}/graph/clear`)
+
+export const mergeGraph = (projectId: string) =>
+  api.post(`/projects/${projectId}/graph/merge`)
+
+export const previewMergeGraphWithLlm = (projectId: string, data: any) =>
+  api.post(`/projects/${projectId}/graph/merge/llm/preview`, data)
+
+export const confirmMergeGraphWithLlm = (projectId: string, reviewId: string, groups: any[]) =>
+  api.post(`/projects/${projectId}/graph/merge/llm/${reviewId}/confirm`, { groups })
+
+export const initWeldingDemo = () =>
+  api.post('/demo/welding')
+
+export const loadWeldingDemo = (projectId: string) =>
+  api.post(`/projects/${projectId}/demo/welding`)
+
+export const loadMergeDemo = (projectId: string) =>
+  api.post(`/projects/${projectId}/demo/merge`)
+
+// ── Stats ──
+export const getStats = (projectId: string) =>
+  api.get(`/projects/${projectId}/stats`)
+
+// ── Health ──
+export const getHealth = () => api.get('/health')
+
+export default api

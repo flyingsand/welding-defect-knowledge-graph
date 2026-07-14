@@ -1,0 +1,34 @@
+/* ── Global Styles ── */
+:root {
+  --kg-primary: #409eff;
+  --kg-bg: #f0f2f5;
+  --kg-card-bg: #ffffff;
+  --kg-text: #303133;
+  --kg-text-secondary: #909399;
+  --kg-border: #e4e7ed;
+  --kg-shadow: 0 2px 12px rgba(0, 0, 0, 0.06);
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  font-family: 'Helvetica Neue', Helvetica, 'PingFang SC', 'Hiragino Sans GB',
+    'Microsoft YaHei', Arial, sans-serif;
+  background: var(--kg-bg);
+  color: var(--kg-text);
+  min-height: 100vh;
+}
+
+#app {
+  min-height: 100vh;
+}
+
+.page-container {
+  max-width: 1400px;
+  margin: 0 auto;
+  padding: 20px;
+}
