@@ -1930,7 +1930,8 @@ def reset_interactive_state():
 def get_project_checker_catalog(pid):
     try:
         ensure_project_exists(pid)
-        return jsonify({"checkers": checker_catalog(), "signals": signal_catalog()})
+        samples = INTERACTIVE_SAMPLES if pid == INTERACTIVE_DEMO_PROJECT_ID else []
+        return jsonify({"checkers": checker_catalog(), "signals": signal_catalog(), "samples": samples})
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
 

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue'
+import { ref, onMounted, onUnmounted, computed } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   getProject,
@@ -78,7 +78,11 @@ const checkerRunning = ref(false)
 const checkerRunId = ref(crypto.randomUUID())
 const checkerInputText = ref('{}')
 const checkerRuntimeState = ref<any>(null)
-const checkerCatalog = ref<{ checkers: any[]; signals: string[] }>({ checkers: [], signals: [] })
+const checkerCatalog = ref<{ checkers: any[]; signals: string[]; samples: any[] }>({ checkers: [], signals: [], samples: [] })
+const selectedCheckerSample = ref<number | null>(null)
+const checkerFlowPlaying = ref(false)
+const checkerFlowCursor = ref(0)
+let checkerFlowTimer: number | null = null
 
 // Upload form
 const uploadSchemaDef = ref('')
@@ -575,14 +579,46 @@ async function executeProjectCheckers() {
   }
 }
 
+function applyCheckerSample(index: number) {
+  const sample = checkerCatalog.value.samples?.[index]
+  if (!sample) return
+  selectedCheckerSample.value = index
+  checkerInputText.value = JSON.stringify(sample.input, null, 2)
+}
+
 async function resetProjectCheckerWindow() {
+  stopCheckerFlow()
   checkerRunId.value = crypto.randomUUID()
   await resetProjectCheckers(projectId.value, checkerRunId.value)
   checkerRuntimeState.value = null
   ElMessage.success('已重置检查器运行窗口')
 }
 
+async function runNextCheckerSample() {
+  if (!checkerFlowPlaying.value || !checkerCatalog.value.samples?.length) return
+  const index = checkerFlowCursor.value % checkerCatalog.value.samples.length
+  applyCheckerSample(index)
+  checkerFlowCursor.value += 1
+  await executeProjectCheckers()
+  if (checkerFlowPlaying.value) {
+    checkerFlowTimer = window.setTimeout(runNextCheckerSample, 1800)
+  }
+}
+
+function startCheckerFlow() {
+  if (checkerFlowPlaying.value || !checkerCatalog.value.samples?.length) return
+  checkerFlowPlaying.value = true
+  void runNextCheckerSample()
+}
+
+function stopCheckerFlow() {
+  checkerFlowPlaying.value = false
+  if (checkerFlowTimer !== null) window.clearTimeout(checkerFlowTimer)
+  checkerFlowTimer = null
+}
+
 onMounted(loadAll)
+onUnmounted(stopCheckerFlow)
 </script>
 
 <template>
@@ -834,9 +870,29 @@ onMounted(loadAll)
         </div>
       </div>
       <h4>输入 JSON</h4>
+      <el-select
+        v-if="checkerCatalog.samples?.length"
+        v-model="selectedCheckerSample"
+        class="checker-sample-select"
+        placeholder="选择内置数据样例"
+        @change="applyCheckerSample"
+      >
+        <el-option
+          v-for="(sample, index) in checkerCatalog.samples"
+          :key="sample.name"
+          :label="sample.name"
+          :value="index"
+        />
+      </el-select>
       <el-input v-model="checkerInputText" type="textarea" :rows="11" class="checker-json-input" />
       <div class="drawer-actions checker-actions">
         <el-button type="primary" :loading="checkerRunning" @click="executeProjectCheckers">运行一次</el-button>
+        <el-button
+          v-if="checkerCatalog.samples?.length && !checkerFlowPlaying"
+          type="success"
+          @click="startCheckerFlow"
+        >播放样例流</el-button>
+        <el-button v-if="checkerFlowPlaying" type="warning" @click="stopCheckerFlow">暂停样例流</el-button>
         <el-button @click="resetProjectCheckerWindow">重置窗口</el-button>
       </div>
       <template v-if="checkerRuntimeState">
@@ -1518,6 +1574,7 @@ onMounted(loadAll)
 .checker-catalog-item span { margin: 0 8px; color: #64748b; font-size: 12px; }
 .checker-catalog-item .el-tag { margin: 3px; }
 .checker-json-input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.checker-sample-select { width: 100%; margin-bottom: 10px; }
 .checker-actions { margin: 12px 0 20px; }
 .checker-result-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid #edf0f2; }
 
