@@ -46,7 +46,7 @@ const llmMergeLoading = ref(false)
 const showMergeReviewDialog = ref(false)
 const mergeReviewSubmitting = ref(false)
 const mergeReviewId = ref('')
-type MergeReviewNode = { id: string; label: string; name: string }
+type MergeReviewNode = { id: string; label: string; name: string; is_checker?: boolean }
 type MergeReviewGroup = { node_ids: string[]; reason: string; nodes: MergeReviewNode[] }
 const mergeReviewGroups = ref<MergeReviewGroup[]>([])
 const mergeDemoLoading = ref(false)
@@ -275,6 +275,11 @@ function selectMergeRepresentative(groupIndex: number, nodeId: string) {
   if (!group || group.node_ids[0] === nodeId) return
   const selectedNode = group.nodes.find((node) => node.id === nodeId)
   if (!selectedNode) return
+  const protectedChecker = group.nodes.find((node) => node.is_checker)
+  if (protectedChecker && protectedChecker.id !== nodeId) {
+    ElMessage.warning('检查器节点是受保护的合并代表，不能改为普通节点')
+    return
+  }
   group.node_ids = [nodeId, ...group.node_ids.filter((id) => id !== nodeId)]
   group.nodes = [selectedNode, ...group.nodes.filter((node) => node.id !== nodeId)]
 }
@@ -934,6 +939,7 @@ onMounted(loadAll)
             >
               <div class="review-item-main">
                 <el-tag size="small">{{ node.label }}</el-tag>
+                <el-tag v-if="node.is_checker" size="small" type="warning">受保护检查器</el-tag>
                 <strong>{{ node.name }}</strong>
                 <span class="review-id">{{ node.id }}</span>
                 <el-tag v-if="nodeIndex === 0" size="small" type="success">保留节点</el-tag>

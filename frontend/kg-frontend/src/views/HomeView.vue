@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { getProjects, createProject, deleteProject, initWeldingDemo } from '../api'
+import { getProjects, createProject, deleteProject, initWeldingDemo, initInteractiveDemo } from '../api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 const router = useRouter()
@@ -10,6 +10,7 @@ const showDialog = ref(false)
 const newProject = ref({ name: '', description: '', schema_def: '' })
 const loading = ref(false)
 const demoLoading = ref(false)
+const interactiveLoading = ref(false)
 
 async function loadProjects() {
   loading.value = true
@@ -50,6 +51,19 @@ async function handleInitDemo() {
     ElMessage.error('初始化 Demo 失败：' + (e.response?.data?.error || e.message))
   } finally {
     demoLoading.value = false
+  }
+}
+
+async function handleInteractiveDemo() {
+  interactiveLoading.value = true
+  try {
+    await initInteractiveDemo()
+    await loadProjects()
+    router.push({ name: 'interactive-demo' })
+  } catch (e: any) {
+    ElMessage.error('初始化交互 Demo 失败：' + (e.response?.data?.error || e.message))
+  } finally {
+    interactiveLoading.value = false
   }
 }
 
@@ -96,6 +110,10 @@ onMounted(loadProjects)
         <el-button type="success" size="large" :loading="demoLoading" @click="handleInitDemo">
           <el-icon><DataAnalysis /></el-icon>
           打开焊接 Demo
+        </el-button>
+        <el-button type="warning" size="large" :loading="interactiveLoading" @click="handleInteractiveDemo">
+          <el-icon><Connection /></el-icon>
+          打开多信号检查器 Demo
         </el-button>
         <el-button @click="loadProjects" size="large">
           <el-icon><Refresh /></el-icon>

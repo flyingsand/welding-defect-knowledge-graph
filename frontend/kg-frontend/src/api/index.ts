@@ -61,6 +61,14 @@ export const confirmMergeGraphWithLlm = (projectId: string, reviewId: string, gr
 export const initWeldingDemo = () =>
   api.post('/demo/welding')
 
+export const initInteractiveDemo = () => api.post('/demo/interactive')
+export const getInteractiveCatalog = () => api.get('/demo/interactive/catalog')
+export const runInteractiveDemo = (data: { run_id: string; input: Record<string, any> }) =>
+  api.post('/demo/interactive/run', data)
+export const getInteractiveState = () => api.get('/demo/interactive/state')
+export const resetInteractiveState = (runId?: string) =>
+  api.post('/demo/interactive/reset', { run_id: runId })
+
 export const loadWeldingDemo = (projectId: string) =>
   api.post(`/projects/${projectId}/demo/welding`)
 

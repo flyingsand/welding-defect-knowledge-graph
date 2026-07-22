@@ -21,6 +21,13 @@ from welding_demo import (
     WELDING_MERGE_DEMO_GRAPH,
     WELDING_SCHEMA_DEF,
 )
+from checker_runtime import checker_catalog, runtime, signal_catalog
+from interactive_demo import (
+    INTERACTIVE_DEMO_GRAPH,
+    INTERACTIVE_DEMO_PROJECT_ID,
+    INTERACTIVE_DEMO_PROJECT_NAME,
+    INTERACTIVE_SAMPLES,
+)
 
 # ── Config ──────────────────────────────────────────────
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
@@ -165,6 +172,22 @@ def ensure_demo_project():
     db.commit()
     db.close()
     return DEMO_PROJECT_ID
+
+
+def ensure_interactive_demo_project():
+    now = datetime.utcnow().isoformat()
+    db = get_db()
+    description = "检查器输出多类型异常信号，节点按属性过滤、传播并聚合告警。"
+    row = db.execute("SELECT id FROM projects WHERE id=?", (INTERACTIVE_DEMO_PROJECT_ID,)).fetchone()
+    if row:
+        db.execute("UPDATE projects SET name=?, description=?, updated_at=? WHERE id=?",
+                   (INTERACTIVE_DEMO_PROJECT_NAME, description, now, INTERACTIVE_DEMO_PROJECT_ID))
+    else:
+        db.execute("INSERT INTO projects (id, name, description, schema_def, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+                   (INTERACTIVE_DEMO_PROJECT_ID, INTERACTIVE_DEMO_PROJECT_NAME, description, "", now, now))
+    db.commit()
+    db.close()
+    return INTERACTIVE_DEMO_PROJECT_ID
 
 
 if os.getenv("KG_SKIP_BOOTSTRAP") != "1":
@@ -436,8 +459,10 @@ def normalize_node_text(value):
 
 
 def canonical_node_key(node):
-    """Return a stable merge key; different labels intentionally do not merge."""
+    """Return a stable merge key, with Checker treated as a protected method."""
     label = node.get("label", "Entity")
+    if label == "Checker" and is_checker_node(node):
+        label = "DetectionMethod"
     candidates = [
         normalize_node_text(node.get("name")),
         normalize_node_text(node.get("id")),
@@ -447,6 +472,38 @@ def canonical_node_key(node):
         if candidate in aliases:
             return f"{label}:{aliases[candidate]}"
     return f"{label}:{candidates[0] or candidates[1]}"
+
+
+CHECKER_PROTECTED_PROPERTIES = {
+    "checker_key", "input_field", "low_threshold", "high_threshold",
+    "drop_threshold", "energy_threshold", "confidence_threshold",
+}
+
+
+def is_checker_node(node):
+    return bool(str((node.get("properties") or {}).get("checker_key") or "").strip())
+
+
+def merge_node_properties(base_node, incoming_node):
+    """Merge properties while preserving checker identity and routing semantics."""
+    base_props = dict(base_node.get("properties") or {})
+    incoming_props = dict(incoming_node.get("properties") or {})
+    checker_node = base_node if is_checker_node(base_node) else incoming_node if is_checker_node(incoming_node) else None
+    base_accepts = base_props.get("accepted_signals", None)
+    incoming_accepts = incoming_props.get("accepted_signals", None)
+    merged = {**base_props, **incoming_props}
+    if base_accepts is None or incoming_accepts is None:
+        merged.pop("accepted_signals", None)
+    elif isinstance(base_accepts, list) and isinstance(incoming_accepts, list):
+        merged["accepted_signals"] = list(dict.fromkeys(base_accepts + incoming_accepts))
+    if checker_node:
+        checker_props = checker_node.get("properties") or {}
+        for key in CHECKER_PROTECTED_PROPERTIES:
+            if key in checker_props:
+                merged[key] = checker_props[key]
+            else:
+                merged.pop(key, None)
+    return merged
 
 
 def choose_node_name(current, candidate):
@@ -475,6 +532,8 @@ def merge_graph_data(graphs):
     for graph in graphs:
         for node in graph.get("nodes", []):
             node_key = canonical_node_key(node)
+            if node_key in merged_nodes and is_checker_node(node) and is_checker_node(merged_nodes[node_key]):
+                node_key = f"{node_key}:checker:{node['id']}"
             node_key_by_id[node["id"]] = node_key
             if node_key not in merged_nodes:
                 merged_nodes[node_key] = {
@@ -488,9 +547,16 @@ def merge_graph_data(graphs):
                 merged_nodes[node_key]["properties"].setdefault("merged_from", [])
             else:
                 existing = merged_nodes[node_key]
-                existing["label"] = existing.get("label") or node.get("label", "Entity")
-                existing["name"] = choose_node_name(existing.get("name"), node.get("name", node["id"]))
-                existing["properties"].update(node.get("properties", {}))
+                if is_checker_node(node) and not is_checker_node(existing):
+                    merged_from = existing["properties"].get("merged_from", [])
+                    existing.update({"id": node["id"], "label": node.get("label", "Entity"),
+                                     "name": node.get("name", node["id"])})
+                    existing["properties"] = merge_node_properties(existing, node)
+                    existing["properties"]["merged_from"] = merged_from
+                else:
+                    existing["label"] = existing.get("label") or node.get("label", "Entity")
+                    existing["name"] = choose_node_name(existing.get("name"), node.get("name", node["id"]))
+                    existing["properties"] = merge_node_properties(existing, node)
             merged_from = merged_nodes[node_key]["properties"].setdefault("merged_from", [])
             if node["id"] not in merged_from:
                 merged_from.append(node["id"])
@@ -558,6 +624,8 @@ def build_llm_node_merge_prompts(graph):
 6. 不要合并 Sample 与 WeldingDefect、Feature 与 DetectionMethod 等不同类型节点。
 7. label 相同只是必要条件，不是合并理由。绝对不能把某个 label 的所有节点放在一组。
 8. 每个组内的所有节点必须指向同一个具体概念；如果理由是“不合并”、“概念不同”或“无明确同义关系”，该组必须完全不返回。
+9. properties.checker_key 非空的节点是受保护检查器；两个检查器永远不得合并。
+10. 一个检查器可与同义的普通检测方法合并，但必须把检查器 ID 放在 node_ids 首位。
 
 错误示例（不得返回）：
 {"node_ids": ["重构误差", "视频特征", "时间窗口平滑"], "reason": "都是 Feature，但概念不同"}
@@ -654,7 +722,12 @@ def load_llm_merge_groups(content, graph, allow_cross_label=False):
             continue
 
         labels = {node_by_id[node_id].get("label", "Entity") for node_id in deduped_ids}
-        if len(labels) > 1 and not allow_cross_label:
+        checker_nodes = [node_by_id[node_id] for node_id in deduped_ids if is_checker_node(node_by_id[node_id])]
+        if len(checker_nodes) > 1:
+            skipped_groups.append({"index": idx, "reason": "检查器节点之间禁止合并", "node_ids": deduped_ids})
+            continue
+        checker_method_merge = len(checker_nodes) == 1 and labels <= {"Checker", "DetectionMethod"}
+        if len(labels) > 1 and not allow_cross_label and not checker_method_merge:
             skipped_groups.append({"index": idx, "reason": "跨实体类型合并被拒绝", "node_ids": deduped_ids})
             continue
 
@@ -669,10 +742,11 @@ def load_llm_merge_groups(content, graph, allow_cross_label=False):
             continue
 
         used_node_ids.update(deduped_ids)
-        valid_groups.append({
-            "node_ids": deduped_ids,
-            "reason": reason,
-        })
+        ordered_ids = deduped_ids
+        if checker_nodes:
+            checker_id = checker_nodes[0]["id"]
+            ordered_ids = [checker_id] + [node_id for node_id in deduped_ids if node_id != checker_id]
+        valid_groups.append({"node_ids": ordered_ids, "reason": reason})
 
     return valid_groups, skipped_groups
 
@@ -712,7 +786,7 @@ def merge_graph_data_with_groups(graph, groups):
         else:
             existing = merged_nodes[node_key]
             existing["name"] = choose_node_name(existing.get("name"), node.get("name", node_id))
-            existing["properties"].update(node.get("properties", {}))
+            existing["properties"] = merge_node_properties(existing, node)
 
         merged_from = merged_nodes[node_key]["properties"].setdefault("merged_from", [])
         if node_id not in merged_from:
@@ -730,12 +804,18 @@ def merge_graph_data_with_groups(graph, groups):
         merged_node = merged_nodes[group_key]
         merged_from = merged_node["properties"].get("merged_from", [])
         merge_reason = merged_node["properties"].get("llm_merge_reason")
+        merged_accepts_present = "accepted_signals" in merged_node["properties"]
+        merged_accepts = merged_node["properties"].get("accepted_signals")
         merged_node.update({
             "id": representative_id,
             "label": representative.get("label", "Entity"),
             "name": representative.get("name", representative_id),
         })
         merged_node["properties"].update(representative.get("properties", {}))
+        if merged_accepts_present:
+            merged_node["properties"]["accepted_signals"] = merged_accepts
+        else:
+            merged_node["properties"].pop("accepted_signals", None)
         merged_node["properties"]["merged_from"] = merged_from
         if merge_reason:
             merged_node["properties"]["llm_merge_reason"] = merge_reason
@@ -1154,7 +1234,8 @@ def preview_project_graph_merge_with_llm(project_id, llm_config=None):
             "reason": group.get("reason", ""),
             "nodes": [
                 {"id": node_id, "label": node_by_id[node_id].get("label", "Entity"),
-                 "name": node_by_id[node_id].get("name", node_id)}
+                 "name": node_by_id[node_id].get("name", node_id),
+                 "is_checker": is_checker_node(node_by_id[node_id])}
                 for node_id in group["node_ids"]
             ],
         }
@@ -1792,6 +1873,57 @@ def init_welding_demo():
         "edge_count": edge_count,
         "status": "ready",
     })
+
+
+@app.route("/api/demo/interactive", methods=["POST"])
+def init_interactive_demo():
+    """Create the typed-signal checker demo and reset its live window."""
+    try:
+        pid = ensure_interactive_demo_project()
+        clear_project_graph(pid)
+        node_count, edge_count = insert_graph_data(pid, INTERACTIVE_DEMO_GRAPH)
+        runtime.reset()
+        return jsonify({"project_id": pid, "node_count": node_count, "edge_count": edge_count,
+                        "samples": INTERACTIVE_SAMPLES})
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/demo/interactive/catalog", methods=["GET"])
+def get_interactive_catalog():
+    return jsonify({"checkers": checker_catalog(), "signals": signal_catalog(),
+                    "samples": INTERACTIVE_SAMPLES})
+
+
+@app.route("/api/demo/interactive/run", methods=["POST"])
+def run_interactive_demo():
+    payload = request.get_json(silent=True) or {}
+    run_id = str(payload.get("run_id") or "").strip()
+    if not run_id:
+        return jsonify({"error": "run_id 不能为空"}), 400
+    try:
+        ensure_project_exists(INTERACTIVE_DEMO_PROJECT_ID)
+        graph = get_graph_data(INTERACTIVE_DEMO_PROJECT_ID)
+        return jsonify(runtime.execute(run_id, payload.get("input", {}), graph))
+    except (ValueError, GraphValidationError) as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/demo/interactive/state", methods=["GET"])
+def get_interactive_state():
+    return jsonify(runtime.current())
+
+
+@app.route("/api/demo/interactive/reset", methods=["POST"])
+def reset_interactive_state():
+    payload = request.get_json(silent=True) or {}
+    return jsonify(runtime.reset(payload.get("run_id")))
 
 
 @app.route("/api/projects/<pid>/demo/merge", methods=["POST"])

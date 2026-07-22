@@ -12,6 +12,7 @@
 - 内置焊接缺陷、样本、图像、波形、工艺因素和检测方法的离线 Demo。
 - 可选调用 DeepSeek 或 OpenAI-compatible API 从文本自动抽取实体关系。
 - 支持长文本分块抽取、规则节点合并和带人工确认的 AI 语义融合。
+- 内置多信号检查器 Demo：Python 装饰器注册检查函数，异常信号按节点属性过滤、传播并聚合告警。
 
 ## 架构
 
@@ -50,6 +51,8 @@ docker compose up --build
 | Neo4j Browser | http://localhost:7474 | 用户名 `neo4j`，密码见 `.env` |
 
 打开前端后点击“打开焊接 Demo”即可载入离线样例。AI 抽取是可选功能，未配置 API Key 不影响项目管理、图谱编辑和 Demo。
+
+点击“打开多信号检查器 Demo”可手动输入 JSON 或播放内置样例流。电压检查器会区分 `voltage.low` 与 `voltage.high`，下游节点仅接收它们在 `accepted_signals` 中声明的信号。
 
 常用命令：
 

@@ -13,6 +13,11 @@ const router = createRouter({
       name: 'project',
       component: () => import('../views/ProjectView.vue'),
     },
+    {
+      path: '/demo/interactive',
+      name: 'interactive-demo',
+      component: () => import('../views/InteractiveDemoView.vue'),
+    },
   ],
 })
 

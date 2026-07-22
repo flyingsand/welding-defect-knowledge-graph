@@ -17,9 +17,18 @@ interface GraphEdge {
   properties?: Record<string, any>
 }
 
+interface RuntimeState {
+  active_nodes?: { id: string; severity: number }[]
+  active_edges?: { source: string; target: string; severity: number; signal_key: string }[]
+  filtered?: { node_id: string; signal_key: string }[]
+  defects?: { id: string; count: number; threshold: number; alarmed: boolean }[]
+}
+
 const props = defineProps<{
   nodes: GraphNode[]
   edges: GraphEdge[]
+  runtimeState?: RuntimeState | null
+  stableLayout?: boolean
 }>()
 
 const emit = defineEmits(['nodeClick', 'edgeClick'])
@@ -48,25 +57,68 @@ function getColor(label: string): string {
 
 function buildOption(): EChartsOption {
   const categories = [...new Set(props.nodes.map((n) => n.label))]
+  const hasRuntime = Boolean(props.runtimeState)
+  const activeNodes = new Map((props.runtimeState?.active_nodes || []).map((item) => [item.id, item.severity]))
+  const alarmed = new Map((props.runtimeState?.defects || []).filter((item) => item.alarmed).map((item) => [item.id, item]))
+  const filtered = new Set((props.runtimeState?.filtered || []).map((item) => item.node_id))
+  const activeEdges = new Map((props.runtimeState?.active_edges || []).map((item) => [`${item.source}->${item.target}`, item]))
 
-  const nodes = props.nodes.map((n) => ({
+  const laneOrder = ['Checker', 'DetectionMethod', 'Anomaly', 'Feature', 'WeldingDefect']
+  const laneByLabel = new Map<string, number>()
+  for (const label of categories) {
+    const preferred = laneOrder.indexOf(label)
+    laneByLabel.set(label, preferred >= 0 ? preferred : laneByLabel.size)
+  }
+  const activeLanes = [...new Set([...laneByLabel.values()])].sort((a, b) => a - b)
+  const compactLane = new Map(activeLanes.map((lane, index) => [lane, index]))
+  const nodesByLabel = new Map<string, GraphNode[]>()
+  for (const node of props.nodes) {
+    const group = nodesByLabel.get(node.label) || []
+    group.push(node)
+    nodesByLabel.set(node.label, group)
+  }
+
+  const nodes = props.nodes.map((n) => {
+    const severity = activeNodes.get(n.id)
+    const alarm = alarmed.get(n.id)
+    const degreeSize = Math.max(30, Math.min(60, 30 + (props.edges.filter(
+      (e) => e.source === n.id || e.target === n.id
+    ).length) * 5))
+    const lane = compactLane.get(laneByLabel.get(n.label) || 0) || 0
+    const siblings = nodesByLabel.get(n.label) || [n]
+    const row = siblings.findIndex((item) => item.id === n.id)
+    const stablePosition = props.stableLayout ? {
+      x: 110 + lane * (680 / Math.max(activeLanes.length - 1, 1)),
+      y: 100 + (row + 1) * (440 / (siblings.length + 1)),
+      fixed: true,
+    } : {}
+    return ({
     id: n.id,
     name: n.id,
     displayName: n.name,
     category: categories.indexOf(n.label),
-    symbolSize: Math.max(30, Math.min(60, 30 + (props.edges.filter(
-      (e) => e.source === n.id || e.target === n.id
-    ).length) * 5)),
+    symbolSize: alarm ? 72 : degreeSize + (severity ? severity * 14 : 0),
     label: {
       show: true,
       formatter: (params: any) => params.data.displayName || params.data.name,
     },
-    itemStyle: { color: getColor(n.label) },
+    itemStyle: {
+      color: alarm ? '#f04444' : getColor(n.label),
+      opacity: hasRuntime && severity === undefined && !alarm ? (filtered.has(n.id) ? 0.34 : 0.16) : 1,
+      borderColor: alarm ? '#7f1d1d' : severity !== undefined ? '#fff' : undefined,
+      borderWidth: alarm ? 5 : severity !== undefined ? 2 : 0,
+      shadowBlur: alarm ? 28 : severity !== undefined ? 12 : 0,
+      shadowColor: alarm ? '#ef4444' : '#60a5fa',
+    },
     value: n.label,
     properties: n.properties,
-  }))
+    runtimeCount: alarm?.count,
+    ...stablePosition,
+  })})
 
-  const edges = props.edges.map((e) => ({
+  const edges = props.edges.map((e) => {
+    const active = activeEdges.get(`${e.source}->${e.target}`)
+    return ({
     source: e.source,
     target: e.target,
     type: e.type,
@@ -78,10 +130,12 @@ function buildOption(): EChartsOption {
       color: '#666',
     },
     lineStyle: {
-      color: '#aaa',
+      color: active ? '#f59e0b' : '#aaa',
+      opacity: hasRuntime ? (active ? 1 : 0.1) : 0.6,
+      width: active ? 2 + active.severity * 4 : 2,
       curveness: 0.2,
     },
-  }))
+  })})
 
   return {
     tooltip: {
@@ -89,6 +143,7 @@ function buildOption(): EChartsOption {
       formatter: (params: any) => {
         if (params.dataType === 'node') {
           let html = `<strong>${params.data.displayName || params.data.name}</strong><br/>类型: ${params.data.value}`
+          if (params.data.runtimeCount !== undefined) html += `<br/><strong>异常信号: ${params.data.runtimeCount}</strong>`
           if (params.data.properties) {
             for (const [k, v] of Object.entries(params.data.properties)) {
               html += `<br/>${k}: ${v}`
@@ -110,11 +165,12 @@ function buildOption(): EChartsOption {
       textStyle: { fontSize: 13 },
     },
     animationDuration: 1500,
+    animationDurationUpdate: props.stableLayout ? 250 : 800,
     animationEasingUpdate: 'quinticInOut' as const,
     series: [
       {
         type: 'graph',
-        layout: 'force',
+        layout: props.stableLayout ? 'none' : 'force',
         data: nodes,
         links: edges,
         categories: categories.map((c) => ({
@@ -133,7 +189,7 @@ function buildOption(): EChartsOption {
           repulsion: 300,
           gravity: 0.1,
           edgeLength: [100, 250],
-          layoutAnimation: true,
+          layoutAnimation: !props.stableLayout,
         },
         emphasis: {
           focus: 'adjacency',
@@ -202,7 +258,7 @@ function handleResize() {
 }
 
 watch(
-  () => [props.nodes, props.edges],
+  () => [props.nodes, props.edges, props.runtimeState],
   () => {
     nextTick(renderChart)
   },
