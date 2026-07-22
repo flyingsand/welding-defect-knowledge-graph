@@ -39,6 +39,7 @@ pnpm-debug.log*
 # Generated and temporary output
 tmp/
 output/
+docs/ignore/
 *.tmp
 *.bak
 
