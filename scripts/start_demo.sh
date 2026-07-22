@@ -9,9 +9,11 @@ FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 PYPI_INDEX_URL="${PYPI_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 PNPM_REGISTRY="${PNPM_REGISTRY:-https://registry.npmmirror.com}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
+EXISTING_NEO4J_CONTAINER="${EXISTING_NEO4J_CONTAINER:-kg-neo4j}"
 PNPM_CMD=()
 BACKEND_PID=""
 FRONTEND_PID=""
+NEO4J_PASSWORD_EFFECTIVE="${NEO4J_PASSWORD:-change-me-before-sharing}"
 
 cleanup() {
   trap - INT TERM EXIT
@@ -70,8 +72,17 @@ fi
 echo "Installing frontend dependencies..."
 (cd "$FRONTEND_DIR" && "${PNPM_CMD[@]}" install --frozen-lockfile --registry "$PNPM_REGISTRY")
 
-echo "Starting Neo4j..."
-docker compose -f "$ROOT_DIR/docker-compose.yml" up -d neo4j
+if docker container inspect "$EXISTING_NEO4J_CONTAINER" >/dev/null 2>&1; then
+  echo "Reusing existing Neo4j container: $EXISTING_NEO4J_CONTAINER"
+  docker compose -f "$ROOT_DIR/docker-compose.yml" stop neo4j >/dev/null 2>&1 || true
+  docker start "$EXISTING_NEO4J_CONTAINER" >/dev/null
+  EXISTING_NEO4J_AUTH="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \
+    "$EXISTING_NEO4J_CONTAINER" | awk -F= '$1 == "NEO4J_AUTH" {sub(/^[^=]*=/, ""); print; exit}')"
+  NEO4J_PASSWORD_EFFECTIVE="${NEO4J_PASSWORD:-${EXISTING_NEO4J_AUTH#neo4j/}}"
+else
+  echo "Starting project Neo4j..."
+  docker compose -f "$ROOT_DIR/docker-compose.yml" up -d neo4j
+fi
 
 echo "Starting backend at http://127.0.0.1:$BACKEND_PORT"
 (
@@ -79,7 +90,7 @@ echo "Starting backend at http://127.0.0.1:$BACKEND_PORT"
   PORT="$BACKEND_PORT" \
   NEO4J_URI="${NEO4J_URI:-bolt://localhost:7687}" \
   NEO4J_USER="${NEO4J_USER:-neo4j}" \
-  NEO4J_PASS="${NEO4J_PASS:-${NEO4J_PASSWORD:-change-me-before-sharing}}" \
+  NEO4J_PASS="${NEO4J_PASS:-$NEO4J_PASSWORD_EFFECTIVE}" \
   "$BACKEND_DIR/.venv/bin/python" -c \
     "import os; from app import app; app.run(host='127.0.0.1', port=int(os.environ['PORT']), debug=False, use_reloader=False)"
 ) &

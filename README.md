@@ -54,6 +54,9 @@ docker compose up --build
 
 点击“打开多信号检查器 Demo”可手动输入 JSON 或播放内置样例流。电压检查器会区分 `voltage.low` 与 `voltage.high`，下游节点仅接收它们在 `accepted_signals` 中声明的信号。
 
+任意普通项目也可以直接使用检查器：在现有节点属性编辑器中添加 `checker_key`、`input_field` 和“文本列表”类型的 `accepted_signals`，再点击图谱工具栏的“运行检查器”。AI 抽取、人工审核、规则合并和 AI 融合可与该运行方式并用。
+数据输入也可以作为 `DataType` 节点建模，用 `FEEDS_CHECKER` 关系连接检查器；该关系只表示数据依赖，不参与 `SIGNALS_TO` 异常信号传播。
+
 常用命令：
 
 ```bash

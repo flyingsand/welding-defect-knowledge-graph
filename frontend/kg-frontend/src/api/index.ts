@@ -69,6 +69,15 @@ export const getInteractiveState = () => api.get('/demo/interactive/state')
 export const resetInteractiveState = (runId?: string) =>
   api.post('/demo/interactive/reset', { run_id: runId })
 
+export const getProjectCheckerCatalog = (projectId: string) =>
+  api.get(`/projects/${projectId}/checker/catalog`)
+export const runProjectCheckers = (projectId: string, data: { run_id: string; input: Record<string, any> }) =>
+  api.post(`/projects/${projectId}/checker/run`, data)
+export const getProjectCheckerState = (projectId: string) =>
+  api.get(`/projects/${projectId}/checker/state`)
+export const resetProjectCheckers = (projectId: string, runId?: string) =>
+  api.post(`/projects/${projectId}/checker/reset`, { run_id: runId })
+
 export const loadWeldingDemo = (projectId: string) =>
   api.post(`/projects/${projectId}/demo/welding`)
 

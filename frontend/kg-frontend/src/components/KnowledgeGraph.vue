@@ -63,7 +63,7 @@ function buildOption(): EChartsOption {
   const filtered = new Set((props.runtimeState?.filtered || []).map((item) => item.node_id))
   const activeEdges = new Map((props.runtimeState?.active_edges || []).map((item) => [`${item.source}->${item.target}`, item]))
 
-  const laneOrder = ['Checker', 'DetectionMethod', 'Anomaly', 'Feature', 'WeldingDefect']
+  const laneOrder = ['DataType', 'Checker', 'DetectionMethod', 'Anomaly', 'Feature', 'WeldingDefect']
   const laneByLabel = new Map<string, number>()
   for (const label of categories) {
     const preferred = laneOrder.indexOf(label)

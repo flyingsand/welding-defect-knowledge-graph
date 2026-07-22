@@ -21,7 +21,7 @@ from welding_demo import (
     WELDING_MERGE_DEMO_GRAPH,
     WELDING_SCHEMA_DEF,
 )
-from checker_runtime import checker_catalog, runtime, signal_catalog
+from checker_runtime import checker_catalog, project_runtime, runtime, signal_catalog
 from interactive_demo import (
     INTERACTIVE_DEMO_GRAPH,
     INTERACTIVE_DEMO_PROJECT_ID,
@@ -1924,6 +1924,53 @@ def get_interactive_state():
 def reset_interactive_state():
     payload = request.get_json(silent=True) or {}
     return jsonify(runtime.reset(payload.get("run_id")))
+
+
+@app.route("/api/projects/<pid>/checker/catalog", methods=["GET"])
+def get_project_checker_catalog(pid):
+    try:
+        ensure_project_exists(pid)
+        return jsonify({"checkers": checker_catalog(), "signals": signal_catalog()})
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/projects/<pid>/checker/run", methods=["POST"])
+def run_project_checkers(pid):
+    payload = request.get_json(silent=True) or {}
+    run_id = str(payload.get("run_id") or "").strip()
+    if not run_id:
+        return jsonify({"error": "run_id 不能为空"}), 400
+    try:
+        ensure_project_exists(pid)
+        graph = get_graph_data(pid)
+        return jsonify(project_runtime(pid).execute(run_id, payload.get("input", {}), graph))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+    except Exception as e:
+        traceback.print_exc()
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/projects/<pid>/checker/state", methods=["GET"])
+def get_project_checker_state(pid):
+    try:
+        ensure_project_exists(pid)
+        return jsonify(project_runtime(pid).current())
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
+
+
+@app.route("/api/projects/<pid>/checker/reset", methods=["POST"])
+def reset_project_checker_state(pid):
+    payload = request.get_json(silent=True) or {}
+    try:
+        ensure_project_exists(pid)
+        return jsonify(project_runtime(pid).reset(payload.get("run_id")))
+    except LookupError as e:
+        return jsonify({"error": str(e)}), 404
 
 
 @app.route("/api/projects/<pid>/demo/merge", methods=["POST"])

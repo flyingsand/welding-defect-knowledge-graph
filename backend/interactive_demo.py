@@ -50,6 +50,14 @@ def image_confidence(value, context):
 
 INTERACTIVE_DEMO_GRAPH = {
     "nodes": [
+        {"id": "data_voltage", "label": "DataType", "name": "电压数据", "properties":
+            {"modality": "voltage", "input_field": "voltage.value", "value_type": "number", "unit": "V"}},
+        {"id": "data_current", "label": "DataType", "name": "电流数据", "properties":
+            {"modality": "current", "input_field": "current.drop", "value_type": "number", "unit": "A"}},
+        {"id": "data_sound", "label": "DataType", "name": "声音能量数据", "properties":
+            {"modality": "sound", "input_field": "sound.energy", "value_type": "number", "unit": "normalized"}},
+        {"id": "data_image", "label": "DataType", "name": "图像置信度数据", "properties":
+            {"modality": "image", "input_field": "image.porosity_confidence", "value_type": "number", "unit": "probability"}},
         {"id": "checker_voltage", "label": "Checker", "name": "电压范围检查器", "properties":
             {"checker_key": "voltage_range", "input_field": "voltage.value", "low_threshold": 18, "high_threshold": 28}},
         {"id": "checker_current", "label": "Checker", "name": "电流跌落检查器", "properties":
@@ -69,6 +77,10 @@ INTERACTIVE_DEMO_GRAPH = {
             {"alarm_threshold": 2, "accepted_signals": ["voltage.high", "current.drop"]}},
     ],
     "edges": [
+        {"source": "data_voltage", "target": "checker_voltage", "type": "FEEDS_CHECKER", "properties": {}},
+        {"source": "data_current", "target": "checker_current", "type": "FEEDS_CHECKER", "properties": {}},
+        {"source": "data_sound", "target": "checker_sound", "type": "FEEDS_CHECKER", "properties": {}},
+        {"source": "data_image", "target": "checker_image", "type": "FEEDS_CHECKER", "properties": {}},
         {"source": "checker_voltage", "target": "anomaly_voltage_low", "type": "SIGNALS_TO", "properties": {}},
         {"source": "checker_voltage", "target": "anomaly_voltage_high", "type": "SIGNALS_TO", "properties": {}},
         {"source": "anomaly_voltage_low", "target": "feature_arc_unstable", "type": "SIGNALS_TO", "properties": {}},

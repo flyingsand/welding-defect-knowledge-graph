@@ -21,6 +21,10 @@ import {
   confirmMergeGraphWithLlm,
   loadWeldingDemo,
   loadMergeDemo,
+  getProjectCheckerCatalog,
+  runProjectCheckers,
+  getProjectCheckerState,
+  resetProjectCheckers,
 } from '../api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import KnowledgeGraph from '../components/KnowledgeGraph.vue'
@@ -56,7 +60,7 @@ const selectedEdge = ref<any>(null)
 const showNodeDialog = ref(false)
 const showRelationshipDialog = ref(false)
 const graphCrudSubmitting = ref(false)
-type PropertyType = 'string' | 'number' | 'boolean'
+type PropertyType = 'string' | 'number' | 'boolean' | 'string_list'
 type PropertyRow = { key: string; value: string | number | boolean; type: PropertyType }
 const nodeForm = ref({ id: '', name: '', label: '', properties: [] as PropertyRow[] })
 const relationshipForm = ref({ source: '', target: '', type: '', properties: [] as PropertyRow[] })
@@ -69,6 +73,12 @@ const reviewSubmitting = ref(false)
 const reviewUploadId = ref('')
 const reviewFilename = ref('')
 const reviewGraph = ref<{ nodes: any[]; edges: any[] }>({ nodes: [], edges: [] })
+const showCheckerDrawer = ref(false)
+const checkerRunning = ref(false)
+const checkerRunId = ref(crypto.randomUUID())
+const checkerInputText = ref('{}')
+const checkerRuntimeState = ref<any>(null)
+const checkerCatalog = ref<{ checkers: any[]; signals: string[] }>({ checkers: [], signals: [] })
 
 // Upload form
 const uploadSchemaDef = ref('')
@@ -386,13 +396,13 @@ function handleEdgeClick(edge: any) {
 function propertiesToRows(properties: Record<string, any>): PropertyRow[] {
   return Object.entries(properties).map(([key, value]) => ({
     key,
-    value: value as any,
-    type: typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : 'string',
+    value: Array.isArray(value) ? value.join(', ') : value as any,
+    type: Array.isArray(value) ? 'string_list' : typeof value === 'number' ? 'number' : typeof value === 'boolean' ? 'boolean' : 'string',
   }))
 }
 
 function rowsToProperties(rows: PropertyRow[]) {
-  const result: Record<string, string | number | boolean> = {}
+  const result: Record<string, string | number | boolean | string[]> = {}
   for (const row of rows) {
     const key = row.key.trim()
     if (!key) throw new Error('属性名不能为空')
@@ -403,6 +413,8 @@ function rowsToProperties(rows: PropertyRow[]) {
       result[key] = value
     } else if (row.type === 'boolean') {
       result[key] = row.value === true || row.value === 'true'
+    } else if (row.type === 'string_list') {
+      result[key] = String(row.value ?? '').split(',').map((item) => item.trim()).filter(Boolean)
     } else {
       result[key] = String(row.value ?? '')
     }
@@ -521,6 +533,53 @@ async function submitDeleteRelationship() {
 
 function goHome() {
   router.push({ name: 'home' })
+}
+
+async function openCheckerRunner() {
+  showCheckerDrawer.value = true
+  try {
+    const [catalogRes, stateRes] = await Promise.all([
+      getProjectCheckerCatalog(projectId.value),
+      getProjectCheckerState(projectId.value),
+    ])
+    checkerCatalog.value = catalogRes.data
+    checkerRuntimeState.value = stateRes.data?.run_id ? stateRes.data : null
+    if (stateRes.data?.run_id) checkerRunId.value = stateRes.data.run_id
+  } catch (e: any) {
+    ElMessage.error('加载检查器配置失败：' + (e.response?.data?.error || e.message))
+  }
+}
+
+async function executeProjectCheckers() {
+  let input: Record<string, any>
+  try {
+    input = JSON.parse(checkerInputText.value)
+  } catch {
+    ElMessage.warning('输入不是有效 JSON')
+    return
+  }
+  checkerRunning.value = true
+  try {
+    const res = await runProjectCheckers(projectId.value, { run_id: checkerRunId.value, input })
+    checkerRuntimeState.value = res.data
+    for (const alert of res.data.new_alerts || []) {
+      await ElMessageBox.alert(
+        `${alert.name}收到 ${alert.count} 个去重异常信号，达到阈值 ${alert.threshold}。`,
+        '缺陷风险告警', { type: 'error', confirmButtonText: '知道了' },
+      )
+    }
+  } catch (e: any) {
+    ElMessage.error('执行检查器失败：' + (e.response?.data?.error || e.message))
+  } finally {
+    checkerRunning.value = false
+  }
+}
+
+async function resetProjectCheckerWindow() {
+  checkerRunId.value = crypto.randomUUID()
+  await resetProjectCheckers(projectId.value, checkerRunId.value)
+  checkerRuntimeState.value = null
+  ElMessage.success('已重置检查器运行窗口')
 }
 
 onMounted(loadAll)
@@ -746,15 +805,58 @@ onMounted(loadAll)
           <el-button type="success" :disabled="graphData.nodes.length < 1" @click="openCreateRelationship">
             <el-icon><Connection /></el-icon>新增关系
           </el-button>
+          <el-button type="warning" :disabled="graphData.nodes.length < 1" @click="openCheckerRunner">
+            <el-icon><DataAnalysis /></el-icon>运行检查器
+          </el-button>
         </div>
         <KnowledgeGraph
           :nodes="graphData.nodes"
           :edges="graphData.edges"
+          :runtime-state="checkerRuntimeState"
+          :stable-layout="Boolean(checkerRuntimeState)"
           @node-click="handleNodeClick"
           @edge-click="handleEdgeClick"
         />
       </div>
     </div>
+
+    <el-drawer v-model="showCheckerDrawer" title="图谱检查器运行" :size="480" direction="rtl">
+      <el-alert type="info" :closable="false" show-icon>
+        <template #title>直接通过节点 Properties 配置绑定与过滤</template>
+        <p><code>checker_key</code> 绑定检查器，<code>input_field</code> 绑定输入字段，<code>accepted_signals</code> 使用“文本列表”类型。</p>
+      </el-alert>
+      <h4>已注册检查器</h4>
+      <div class="checker-catalog">
+        <div v-for="item in checkerCatalog.checkers" :key="item.key" class="checker-catalog-item">
+          <strong>{{ item.key }}</strong>
+          <span>{{ item.description }}</span>
+          <el-tag v-for="signal in item.outputs" :key="signal" size="small">{{ signal }}</el-tag>
+        </div>
+      </div>
+      <h4>输入 JSON</h4>
+      <el-input v-model="checkerInputText" type="textarea" :rows="11" class="checker-json-input" />
+      <div class="drawer-actions checker-actions">
+        <el-button type="primary" :loading="checkerRunning" @click="executeProjectCheckers">运行一次</el-button>
+        <el-button @click="resetProjectCheckerWindow">重置窗口</el-button>
+      </div>
+      <template v-if="checkerRuntimeState">
+        <h4>本轮结果</h4>
+        <div v-for="item in checkerRuntimeState.checker_results" :key="item.checker_id" class="checker-result-item">
+          <span>{{ graphData.nodes.find(node => node.id === item.checker_id)?.name || item.checker_id }}</span>
+          <el-tag :type="item.signals.length ? 'danger' : 'info'">
+            {{ item.signals.length ? item.signals.map((signal:any) => signal.key).join(', ') : '无异常' }}
+          </el-tag>
+        </div>
+        <el-collapse v-if="checkerRuntimeState.filtered?.length || checkerRuntimeState.diagnostics?.length">
+          <el-collapse-item title="过滤与诊断">
+            <p v-for="(item, index) in checkerRuntimeState.filtered" :key="`filter-${index}`">
+              {{ item.signal_key }} 被 {{ item.node_id }} 过滤
+            </p>
+            <p v-for="(item, index) in checkerRuntimeState.diagnostics" :key="`diag-${index}`">{{ item.message }}</p>
+          </el-collapse-item>
+        </el-collapse>
+      </template>
+    </el-drawer>
 
     <!-- Node Detail Drawer -->
     <el-drawer v-model="selectedNode" title="编辑节点" :size="420" direction="rtl">
@@ -774,7 +876,7 @@ onMounted(loadAll)
             <div class="property-editor">
               <div v-for="(row, index) in nodeForm.properties" :key="index" class="property-row">
                 <el-input v-model="row.key" placeholder="属性名" />
-                <el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select>
+                <el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="文本列表" value="string_list" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select>
                 <el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select>
                 <el-input v-else v-model="row.value" placeholder="属性值" />
                 <el-button text type="danger" @click="nodeForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button>
@@ -823,7 +925,7 @@ onMounted(loadAll)
             <el-option v-for="label in graphLabelOptions" :key="label" :label="label" :value="label" />
           </el-select>
         </el-form-item>
-        <el-form-item label="Properties"><div class="property-editor"><div v-for="(row, index) in nodeForm.properties" :key="index" class="property-row"><el-input v-model="row.key" placeholder="属性名" /><el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select><el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select><el-input v-else v-model="row.value" placeholder="属性值" /><el-button text type="danger" @click="nodeForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button></div><el-button text type="primary" @click="addProperty(nodeForm.properties)"><el-icon><Plus /></el-icon>添加属性</el-button></div></el-form-item>
+        <el-form-item label="Properties"><div class="property-editor"><div v-for="(row, index) in nodeForm.properties" :key="index" class="property-row"><el-input v-model="row.key" placeholder="属性名" /><el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="文本列表" value="string_list" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select><el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select><el-input v-else v-model="row.value" :placeholder="row.type === 'string_list' ? '逗号分隔，如 voltage.low, current.drop' : '属性值'" /><el-button text type="danger" @click="nodeForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button></div><el-button text type="primary" @click="addProperty(nodeForm.properties)"><el-icon><Plus /></el-icon>添加属性</el-button></div></el-form-item>
       </el-form>
       <template #footer><el-button @click="showNodeDialog = false">取消</el-button><el-button type="primary" :loading="graphCrudSubmitting" @click="submitCreateNode">创建节点</el-button></template>
     </el-dialog>
@@ -837,7 +939,7 @@ onMounted(loadAll)
             <el-option v-for="type in relationshipTypeOptions" :key="type" :label="type" :value="type" />
           </el-select>
         </el-form-item>
-        <el-form-item label="Properties"><div class="property-editor"><div v-for="(row, index) in relationshipForm.properties" :key="index" class="property-row"><el-input v-model="row.key" placeholder="属性名" /><el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select><el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select><el-input v-else v-model="row.value" placeholder="属性值" /><el-button text type="danger" @click="relationshipForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button></div><el-button text type="primary" @click="addProperty(relationshipForm.properties)"><el-icon><Plus /></el-icon>添加属性</el-button></div></el-form-item>
+        <el-form-item label="Properties"><div class="property-editor"><div v-for="(row, index) in relationshipForm.properties" :key="index" class="property-row"><el-input v-model="row.key" placeholder="属性名" /><el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="文本列表" value="string_list" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select><el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select><el-input v-else v-model="row.value" placeholder="属性值" /><el-button text type="danger" @click="relationshipForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button></div><el-button text type="primary" @click="addProperty(relationshipForm.properties)"><el-icon><Plus /></el-icon>添加属性</el-button></div></el-form-item>
       </el-form>
       <template #footer><el-button @click="showRelationshipDialog = false">取消</el-button><el-button type="primary" :loading="graphCrudSubmitting" @click="submitCreateRelationship">创建关系</el-button></template>
     </el-dialog>
@@ -1410,6 +1512,14 @@ onMounted(loadAll)
     padding-right: 18px;
   }
 }
+
+.checker-catalog { display: flex; flex-direction: column; gap: 8px; margin-bottom: 18px; }
+.checker-catalog-item { padding: 10px; border: 1px solid #e5e7eb; border-radius: 8px; }
+.checker-catalog-item span { margin: 0 8px; color: #64748b; font-size: 12px; }
+.checker-catalog-item .el-tag { margin: 3px; }
+.checker-json-input { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.checker-actions { margin: 12px 0 20px; }
+.checker-result-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid #edf0f2; }
 
 @media (max-width: 900px) {
   .main-content {

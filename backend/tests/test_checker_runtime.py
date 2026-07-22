@@ -1,12 +1,24 @@
 import uuid
 
-from checker_runtime import SignalRuntime, checker_catalog, signal_catalog
+from checker_runtime import SignalRuntime, checker_catalog, project_runtime, signal_catalog
 from interactive_demo import INTERACTIVE_DEMO_GRAPH
 
 
 def test_catalog_contains_declared_typed_signals():
     assert any(item["key"] == "voltage_range" for item in checker_catalog())
     assert {"voltage.low", "voltage.high", "current.drop"} <= set(signal_catalog())
+
+
+def test_demo_models_data_types_without_propagating_over_feed_edges():
+    data_nodes = [node for node in INTERACTIVE_DEMO_GRAPH["nodes"] if node["label"] == "DataType"]
+    feed_edges = [edge for edge in INTERACTIVE_DEMO_GRAPH["edges"] if edge["type"] == "FEEDS_CHECKER"]
+    assert {node["properties"]["modality"] for node in data_nodes} == {"voltage", "current", "sound", "image"}
+    assert len(feed_edges) == 4
+    result = SignalRuntime().execute("data-run", {
+        "voltage": {"value": 16}, "current": {"drop": 8},
+        "sound": {"energy": .2}, "image": {"porosity_confidence": .1},
+    }, INTERACTIVE_DEMO_GRAPH)
+    assert not ({node["id"] for node in data_nodes} & {item["id"] for item in result["active_nodes"]})
 
 
 def test_low_voltage_is_filtered_from_high_branch_and_propagates_to_defect():
@@ -44,6 +56,17 @@ def test_empty_filter_blocks_every_signal():
     result = SignalRuntime().execute(str(uuid.uuid4()), {"value": 40}, graph)
     assert {item["id"] for item in result["active_nodes"]} == {"checker"}
     assert result["filtered"][0]["node_id"] == "blocked"
+
+
+def test_project_runtimes_are_isolated():
+    first = project_runtime("project-a")
+    second = project_runtime("project-b")
+    assert first is project_runtime("project-a")
+    assert first is not second
+    first.reset("window-a")
+    second.reset("window-b")
+    assert first.current()["run_id"] == "window-a"
+    assert second.current()["run_id"] == "window-b"
 
 
 def test_checker_merge_protection_and_representative(app_module):

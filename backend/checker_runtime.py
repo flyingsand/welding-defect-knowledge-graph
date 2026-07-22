@@ -269,3 +269,14 @@ class SignalRuntime:
 
 
 runtime = SignalRuntime()
+
+_project_runtimes = {}
+_project_runtimes_lock = threading.RLock()
+
+
+def project_runtime(project_id):
+    """Return an isolated in-memory runtime for one editable project."""
+    with _project_runtimes_lock:
+        if project_id not in _project_runtimes:
+            _project_runtimes[project_id] = SignalRuntime()
+        return _project_runtimes[project_id]
