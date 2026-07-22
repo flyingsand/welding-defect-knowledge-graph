@@ -9,6 +9,55 @@ def test_catalog_contains_declared_typed_signals():
     assert {"voltage.low", "voltage.high", "current.drop"} <= set(signal_catalog())
 
 
+def test_ai_prompts_include_complete_signal_catalog_and_routing_protocol(app_module):
+    extraction_prompt, _ = app_module.build_extraction_prompts("低电压异常")
+    merge_prompt, _ = app_module.build_llm_node_merge_prompts({"nodes": [], "edges": []})
+    for key in signal_catalog():
+        assert f"key={key}" in extraction_prompt
+        assert f"key={key}" in merge_prompt
+    for required in ("中文描述=", "来源检查器=", "业务含义=", "典型触发=", "严重度=", "传播机制="):
+        assert required in extraction_prompt
+    assert "不匹配信号不激活节点" in extraction_prompt
+    assert "禁止通配符" in extraction_prompt
+    assert "SIGNALS_TO" in extraction_prompt
+
+
+def test_ai_semantics_select_exact_voltage_direction(app_module):
+    graph = app_module.load_graph_json(
+        '{"nodes": ['
+        '{"id":"low","label":"Feature","name":"低电压异常","properties":{}},'
+        '{"id":"high","label":"Feature","name":"高电压热输入过大","properties":{}}'
+        '], "edges": []}'
+    )
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert nodes["low"]["properties"]["accepted_signals"] == ["voltage.low"]
+    assert "voltage.high" not in nodes["low"]["properties"]["accepted_signals"]
+    assert nodes["high"]["properties"]["accepted_signals"] == ["voltage.high"]
+    assert "voltage.low" not in nodes["high"]["properties"]["accepted_signals"]
+
+
+def test_unknown_ai_signal_is_diagnosed_without_dropping_batch(app_module):
+    graph = app_module.load_graph_json(
+        '{"nodes": ['
+        '{"id":"bad","label":"Feature","name":"未知","properties":{"accepted_signals":["voltage.magic"]}},'
+        '{"id":"good","label":"Feature","name":"电流跌落","properties":{}}'
+        '], "edges": []}'
+    )
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert "accepted_signals" not in nodes["bad"]["properties"]
+    assert "voltage.magic" in nodes["bad"]["properties"]["accepted_signals_uncertainty"]
+    assert nodes["good"]["properties"]["accepted_signals"] == ["current.drop"]
+    assert graph["signal_diagnostics"][0]["code"] == "unknown_signal_keys"
+
+
+def test_existing_unfiltered_node_remains_backward_compatible(app_module):
+    graph = app_module.normalize_graph_data({
+        "nodes": [{"id": "legacy", "label": "Feature", "name": "低电压异常", "properties": {}}],
+        "edges": [],
+    })
+    assert "accepted_signals" not in graph["nodes"][0]["properties"]
+
+
 def test_demo_models_data_types_without_propagating_over_feed_edges():
     data_nodes = [node for node in INTERACTIVE_DEMO_GRAPH["nodes"] if node["label"] == "DataType"]
     feed_edges = [edge for edge in INTERACTIVE_DEMO_GRAPH["edges"] if edge["type"] == "FEEDS_CHECKER"]

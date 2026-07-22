@@ -21,7 +21,9 @@ from welding_demo import (
     WELDING_MERGE_DEMO_GRAPH,
     WELDING_SCHEMA_DEF,
 )
-from checker_runtime import checker_catalog, project_runtime, runtime, signal_catalog
+from checker_runtime import (
+    checker_catalog, project_runtime, runtime, signal_catalog, signal_catalog_details,
+)
 from interactive_demo import (
     INTERACTIVE_DEMO_GRAPH,
     INTERACTIVE_DEMO_PROJECT_ID,
@@ -336,7 +338,7 @@ class LLMTruncatedError(ValueError):
     """Raised when the provider stops because max_tokens was exhausted."""
 
 
-def normalize_graph_data(data, drop_invalid_edges=False):
+def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters=False):
     """Validate the LLM response before inserting it into Neo4j."""
     if not isinstance(data, dict):
         raise GraphValidationError("not_object", "AI 返回内容不是 JSON 对象")
@@ -356,6 +358,10 @@ def normalize_graph_data(data, drop_invalid_edges=False):
             raise GraphValidationError("invalid_properties", f"节点 {node['id']} 的 properties 必须是 JSON 对象")
         node.setdefault("properties", {})
 
+    signal_diagnostics = []
+    if validate_signal_filters:
+        signal_diagnostics = validate_ai_signal_selections(nodes)
+
     node_ids = {node["id"] for node in nodes}
     valid_edges = []
     for idx, edge in enumerate(edges, start=1):
@@ -372,7 +378,74 @@ def normalize_graph_data(data, drop_invalid_edges=False):
         edge.setdefault("properties", {})
         valid_edges.append(edge)
 
-    return {"nodes": nodes, "edges": valid_edges if drop_invalid_edges else edges}
+    result = {"nodes": nodes, "edges": valid_edges if drop_invalid_edges else edges}
+    if signal_diagnostics:
+        result["signal_diagnostics"] = signal_diagnostics
+    return result
+
+
+SIGNAL_SEMANTIC_TERMS = {
+    "voltage.low": ("低电压", "电压过低", "欠压", "电弧过短"),
+    "voltage.high": ("高电压", "电压过高", "过压", "热输入过大", "烧穿"),
+    "current.drop": ("电流跌落", "电流下降", "电流骤降", "供电波动"),
+    "sound.energy_spike": ("声音能量", "声能", "声学异常", "声音突增", "飞溅"),
+    "image.porosity": ("图像气孔", "视觉气孔", "气孔图像", "孔洞外观"),
+}
+
+
+def infer_accepted_signals(node):
+    """Conservatively map an AI-created node's explicit semantics to stable keys."""
+    if node.get("label") not in {"Feature", "Anomaly", "WeldingDefect", "Entity"}:
+        return []
+    properties = node.get("properties") or {}
+    text = " ".join(str(value) for value in (
+        node.get("name", ""), properties.get("description", ""), properties.get("business_meaning", "")
+    )).lower()
+    matches = [key for key, terms in SIGNAL_SEMANTIC_TERMS.items() if any(term.lower() in text for term in terms)]
+    return matches
+
+
+def validate_ai_signal_selections(nodes, infer_missing=True):
+    """Validate each AI node independently so one bad filter never drops a batch."""
+    known = set(signal_catalog())
+    diagnostics = []
+    for node in nodes:
+        properties = node.get("properties") or {}
+        node["properties"] = properties
+        node_id = node.get("id", "")
+        if "accepted_signals" not in properties:
+            if not infer_missing:
+                continue
+            inferred = infer_accepted_signals(node)
+            if inferred:
+                properties["accepted_signals"] = inferred
+                properties["accepted_signals_reason"] = "根据节点名称/描述中的明确业务语义与信号目录精确匹配"
+            else:
+                diagnostics.append({"node_id": node_id, "code": "uncertain_signal_selection",
+                                    "message": "语义不足，accepted_signals 保持未配置"})
+            continue
+        accepted = properties.get("accepted_signals")
+        if not isinstance(accepted, list) or any(not isinstance(key, str) for key in accepted):
+            properties.pop("accepted_signals", None)
+            properties["accepted_signals_uncertainty"] = "AI 返回的 accepted_signals 不是字符串数组，已拒绝并改为未配置，请审核"
+            diagnostics.append({"node_id": node_id, "code": "invalid_accepted_signals",
+                                "message": "accepted_signals 必须是已知信号键字符串数组"})
+            continue
+        accepted = list(dict.fromkeys(key.strip() for key in accepted))
+        unknown = [key for key in accepted if key not in known]
+        valid = [key for key in accepted if key in known]
+        if unknown:
+            if valid:
+                properties["accepted_signals"] = valid
+            else:
+                properties.pop("accepted_signals", None)
+            properties["accepted_signals_uncertainty"] = f"已拒绝未知信号键：{', '.join(unknown)}；请人工审核"
+            diagnostics.append({"node_id": node_id, "code": "unknown_signal_keys", "unknown_keys": unknown,
+                                "message": f"已拒绝未知信号键：{', '.join(unknown)}"})
+        else:
+            properties["accepted_signals"] = valid
+        node["properties"] = properties
+    return diagnostics
 
 
 def generate_node_id():
@@ -382,6 +455,7 @@ def generate_node_id():
 
 def remap_graph_node_ids(graph):
     """Assign generated IDs to a new graph and rewrite all edge references."""
+    diagnostics = list(graph.get("signal_diagnostics", []))
     graph = normalize_graph_data({
         "nodes": [dict(node) for node in graph.get("nodes", [])],
         "edges": [dict(edge) for edge in graph.get("edges", [])],
@@ -392,7 +466,13 @@ def remap_graph_node_ids(graph):
         {**edge, "source": id_map[edge["source"]], "target": id_map[edge["target"]]}
         for edge in graph["edges"]
     ]
-    return {"nodes": remapped_nodes, "edges": remapped_edges}
+    result = {"nodes": remapped_nodes, "edges": remapped_edges}
+    if diagnostics:
+        result["signal_diagnostics"] = [
+            {**item, "node_id": id_map.get(item.get("node_id"), item.get("node_id"))}
+            for item in diagnostics
+        ]
+    return result
 
 
 NODE_ALIAS_MAP = {
@@ -581,10 +661,14 @@ def merge_graph_data(graphs):
                     "properties": props,
                 }
 
-    return normalize_graph_data({
+    merged_graph = normalize_graph_data({
         "nodes": list(merged_nodes.values()),
         "edges": list(merged_edges.values()),
     })
+    diagnostics = validate_ai_signal_selections(merged_graph["nodes"], infer_missing=False)
+    if diagnostics:
+        merged_graph["signal_diagnostics"] = diagnostics
+    return merged_graph
 
 
 def build_llm_node_merge_prompts(graph):
@@ -613,7 +697,7 @@ def build_llm_node_merge_prompts(graph):
             "degree": degree_by_id.get(node["id"], 0),
         })
 
-    system_prompt = """你是知识图谱节点融合助手。请判断哪些节点表达同一个真实概念，并只返回 JSON。
+    system_prompt = f"""你是知识图谱节点融合助手。请判断哪些节点表达同一个真实概念，并只返回 JSON。
 
 重要规则：
 1. 只输出 JSON，不要解释，不要使用 markdown。
@@ -626,19 +710,23 @@ def build_llm_node_merge_prompts(graph):
 8. 每个组内的所有节点必须指向同一个具体概念；如果理由是“不合并”、“概念不同”或“无明确同义关系”，该组必须完全不返回。
 9. properties.checker_key 非空的节点是受保护检查器；两个检查器永远不得合并。
 10. 一个检查器可与同义的普通检测方法合并，但必须把检查器 ID 放在 node_ids 首位。
+11. 合并不得修改或伪造 checker_key、input_field、阈值等检查器受保护属性。
+12. accepted_signals 合并语义：任一节点未配置即保持未配置（接收全部）；否则对已知键取去重并集，空数组参与并集。不得使用通配符或任意代码。
+
+{build_signal_prompt_catalog()}
 
 错误示例（不得返回）：
-{"node_ids": ["重构误差", "视频特征", "时间窗口平滑"], "reason": "都是 Feature，但概念不同"}
+{{"node_ids": ["重构误差", "视频特征", "时间窗口平滑"], "reason": "都是 Feature，但概念不同"}}
 
 正确示例（可返回）：
-{"node_ids": ["porosity", "weld_porosity", "气孔"], "reason": "都表示焊缝气孔这一具体缺陷"}
+{{"node_ids": ["porosity", "weld_porosity", "气孔"], "reason": "都表示焊缝气孔这一具体缺陷"}}
 
 返回格式：
-{
+{{
   "groups": [
-    {"node_ids": ["node_a", "node_b"], "reason": "它们是同一概念的不同写法"}
+    {{"node_ids": ["node_a", "node_b"], "reason": "它们是同一概念的不同写法"}}
   ]
-}"""
+}}"""
 
     user_prompt = f"""请从以下节点中找出语义重复、同义或翻译关系的节点组。
 
@@ -841,10 +929,14 @@ def merge_graph_data_with_groups(graph, groups):
                 "properties": props,
             }
 
-    return normalize_graph_data({
+    merged_graph = normalize_graph_data({
         "nodes": list(merged_nodes.values()),
         "edges": list(merged_edges.values()),
     })
+    diagnostics = validate_ai_signal_selections(merged_graph["nodes"], infer_missing=False)
+    if diagnostics:
+        merged_graph["signal_diagnostics"] = diagnostics
+    return merged_graph
 
 
 def split_text_chunks(text, chunk_chars=5000, overlap_chars=300, max_chunks=12):
@@ -891,7 +983,28 @@ def load_graph_json(content, drop_invalid_edges=False):
         data = json.loads(content)
     except json.JSONDecodeError as e:
         raise JsonParseError(f"AI 返回内容不是合法 JSON：{e.msg}", content) from e
-    return normalize_graph_data(data, drop_invalid_edges=drop_invalid_edges)
+    return normalize_graph_data(data, drop_invalid_edges=drop_invalid_edges, validate_signal_filters=True)
+
+
+def build_signal_prompt_catalog():
+    """Render the complete trusted catalog and routing protocol for every AI path."""
+    rows = []
+    for item in signal_catalog_details():
+        rows.append(
+            f"- key={item['key']}；中文描述={item['description_zh']}；来源检查器={item['checker_key']}"
+            f"（{item['checker_description']}）；业务含义={item['business_meaning']}；"
+            f"典型触发={item['typical_trigger']}；严重度={item['severity_meaning']}；传播机制={item['propagation']}"
+        )
+    return """受信任信号目录（只能使用以下稳定 key）：
+{catalog}
+
+精确过滤协议：
+- 节点未配置 properties.accepted_signals：接收全部信号。
+- accepted_signals=[]：拒绝全部信号。
+- 非空数组：仅接收与数组中稳定 key 精确相等的信号。
+- 不匹配信号不激活节点，也不再沿该节点继续传播。
+- 禁止通配符、正则、表达式或任意代码；禁止捏造目录外 key。
+""".format(catalog="\n".join(rows))
 
 
 def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
@@ -906,6 +1019,8 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
 """
 
     system_prompt = f"""你是焊接缺陷检测知识图谱构建专家。请从用户文本中抽取实体和关系，并严格返回 JSON，不要输出解释性文字。
+
+{build_signal_prompt_catalog()}
 
 实体类型优先使用：
 - WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
@@ -926,6 +1041,7 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
 - MAY_CAUSE：工艺因素可能导致缺陷。
 - CAN_DETECT：检测方法可以检测缺陷或特征。
 - USES_MODALITY：检测方法使用图片、电压、电流或声音等模态。
+- SIGNALS_TO：信号从受信任检查器或已激活节点向下游业务节点传播；构建运行时信号链路时应优先正确使用。
 
 输出 JSON 格式：
 {{
@@ -950,7 +1066,10 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
 9. 不要只抽取“焊接缺陷”“检测方法”这类高层概念；优先抽取文本中的具体缺陷名称、具体检测方法、具体传感器/模态、具体特征指标和异常表现。
 10. Feature 是重要实体类型，图像表现、波形异常、频谱特征、统计指标、异常分数、AUC、阈值规则等都应优先作为 Feature 节点。
 11. 不要编造输入文本之外的具体实验数值。
-12. 关系的 source 和 target 必须引用 nodes 中已经声明的节点 id。"""
+12. 关系的 source 和 target 必须引用 nodes 中已经声明的节点 id。
+13. 对新生成的下游节点，按名称、类型、description 和业务含义从目录自动选择应读取的信号，将 key 数组写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。
+14. 语义不确定时不配置 accepted_signals，并写 accepted_signals_uncertainty 请求人工审核；不得捏造信号 key。
+15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。"""
 
     repair_section = ""
     if repair_instruction:
@@ -974,7 +1093,10 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
 
 def build_json_repair_prompts(content, error_message):
     """Build prompts to repair malformed JSON without re-extracting knowledge."""
-    system_prompt = """你是 JSON 修复器。请只修复输入中的 JSON，使其成为合法的知识图谱 JSON 对象，不要新增输入中没有的知识。
+    system_prompt = f"""你是 JSON 修复器。请只修复输入中的 JSON，使其成为合法的知识图谱 JSON 对象，不要新增输入中没有的知识。
+
+{build_signal_prompt_catalog()}
+修复时 accepted_signals 只能保留目录中的稳定 key 字符串数组；不确定时删除该属性并添加 accepted_signals_uncertainty。
 
 返回格式必须为：
 {
@@ -1235,7 +1357,10 @@ def preview_project_graph_merge_with_llm(project_id, llm_config=None):
             "nodes": [
                 {"id": node_id, "label": node_by_id[node_id].get("label", "Entity"),
                  "name": node_by_id[node_id].get("name", node_id),
-                 "is_checker": is_checker_node(node_by_id[node_id])}
+                 "is_checker": is_checker_node(node_by_id[node_id]),
+                 "accepted_signals": (node_by_id[node_id].get("properties") or {}).get("accepted_signals"),
+                 "accepted_signals_reason": (node_by_id[node_id].get("properties") or {}).get("accepted_signals_reason", ""),
+                 "accepted_signals_uncertainty": (node_by_id[node_id].get("properties") or {}).get("accepted_signals_uncertainty", "")}
                 for node_id in group["node_ids"]
             ],
         }
@@ -1893,7 +2018,7 @@ def init_interactive_demo():
 @app.route("/api/demo/interactive/catalog", methods=["GET"])
 def get_interactive_catalog():
     return jsonify({"checkers": checker_catalog(), "signals": signal_catalog(),
-                    "samples": INTERACTIVE_SAMPLES})
+                    "signal_details": signal_catalog_details(), "samples": INTERACTIVE_SAMPLES})
 
 
 @app.route("/api/demo/interactive/run", methods=["POST"])
@@ -1931,7 +2056,8 @@ def get_project_checker_catalog(pid):
     try:
         ensure_project_exists(pid)
         samples = INTERACTIVE_SAMPLES if pid == INTERACTIVE_DEMO_PROJECT_ID else []
-        return jsonify({"checkers": checker_catalog(), "signals": signal_catalog(), "samples": samples})
+        return jsonify({"checkers": checker_catalog(), "signals": signal_catalog(),
+                        "signal_details": signal_catalog_details(), "samples": samples})
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
 

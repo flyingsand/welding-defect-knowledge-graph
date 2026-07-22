@@ -50,7 +50,15 @@ const llmMergeLoading = ref(false)
 const showMergeReviewDialog = ref(false)
 const mergeReviewSubmitting = ref(false)
 const mergeReviewId = ref('')
-type MergeReviewNode = { id: string; label: string; name: string; is_checker?: boolean }
+type MergeReviewNode = {
+  id: string
+  label: string
+  name: string
+  is_checker?: boolean
+  accepted_signals?: string[]
+  accepted_signals_reason?: string
+  accepted_signals_uncertainty?: string
+}
 type MergeReviewGroup = { node_ids: string[]; reason: string; nodes: MergeReviewNode[] }
 const mergeReviewGroups = ref<MergeReviewGroup[]>([])
 const mergeDemoLoading = ref(false)
@@ -73,6 +81,7 @@ const reviewSubmitting = ref(false)
 const reviewUploadId = ref('')
 const reviewFilename = ref('')
 const reviewGraph = ref<{ nodes: any[]; edges: any[] }>({ nodes: [], edges: [] })
+const reviewSignalDiagnostics = ref<{ node_id: string; message: string; unknown_keys?: string[] }[]>([])
 const showCheckerDrawer = ref(false)
 const checkerRunning = ref(false)
 const checkerRunId = ref(crypto.randomUUID())
@@ -173,6 +182,7 @@ async function handleUpload(options: any) {
         nodes: [...res.data.graph_data.nodes],
         edges: [...res.data.graph_data.edges],
       }
+      reviewSignalDiagnostics.value = res.data.graph_data.signal_diagnostics || []
       showReviewDialog.value = true
     }
     await loadAll()
@@ -1014,6 +1024,15 @@ onUnmounted(stopCheckerFlow)
           {{ reviewFilename }}：确认前不会写入图谱。点击右侧叉号可排除不需要的节点或关系；删除节点会同时删除与它关联的关系。
         </template>
       </el-alert>
+      <el-alert
+        v-for="(diagnostic, index) in reviewSignalDiagnostics"
+        :key="`signal-diagnostic-${index}`"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="signal-diagnostic-alert"
+        :title="`节点 ${reviewNodeName(diagnostic.node_id)}：${diagnostic.message}`"
+      />
 
       <div class="review-section">
         <div class="review-heading">节点（{{ reviewGraph.nodes.length }}）</div>
@@ -1024,6 +1043,15 @@ onUnmounted(stopCheckerFlow)
               <el-tag size="small">{{ node.label }}</el-tag>
               <strong>{{ node.name }}</strong>
               <span class="review-id">{{ node.id }}</span>
+              <el-tag v-for="signal in node.properties?.accepted_signals || []" :key="signal" size="small" type="warning">
+                {{ signal }}
+              </el-tag>
+              <span v-if="node.properties?.accepted_signals_reason" class="signal-review-note">
+                选择依据：{{ node.properties.accepted_signals_reason }}
+              </span>
+              <span v-if="node.properties?.accepted_signals_uncertainty" class="signal-review-note is-warning">
+                审核提示：{{ node.properties.accepted_signals_uncertainty }}
+              </span>
             </div>
             <el-button text type="danger" circle aria-label="删除节点" @click="removeReviewNode(node.id)">
               <el-icon><Close /></el-icon>
@@ -1100,6 +1128,9 @@ onUnmounted(stopCheckerFlow)
                 <el-tag v-if="node.is_checker" size="small" type="warning">受保护检查器</el-tag>
                 <strong>{{ node.name }}</strong>
                 <span class="review-id">{{ node.id }}</span>
+                <el-tag v-for="signal in node.accepted_signals || []" :key="signal" size="small" type="warning">{{ signal }}</el-tag>
+                <span v-if="node.accepted_signals_reason" class="signal-review-note">选择依据：{{ node.accepted_signals_reason }}</span>
+                <span v-if="node.accepted_signals_uncertainty" class="signal-review-note is-warning">审核提示：{{ node.accepted_signals_uncertainty }}</span>
                 <el-tag v-if="nodeIndex === 0" size="small" type="success">保留节点</el-tag>
               </div>
               <el-button text type="danger" circle aria-label="删除节点" @click.stop="removeMergeReviewNode(groupIndex, node.id)">

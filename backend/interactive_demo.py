@@ -7,7 +7,12 @@ INTERACTIVE_DEMO_PROJECT_ID = "interactive-checker-demo"
 INTERACTIVE_DEMO_PROJECT_NAME = "多信号检查器交互 Demo"
 
 
-@checker("voltage_range", outputs=["voltage.low", "voltage.high"], description="检测电压过高或过低")
+@checker("voltage_range", outputs=["voltage.low", "voltage.high"], description="检测电压过高或过低", signal_metadata={
+    "voltage.low": {"description_zh": "焊接电压低于下限", "business_meaning": "低电压、电弧偏短或电弧不稳定风险",
+                    "typical_trigger": "电压值 < low_threshold（Demo 默认 18V）", "severity_meaning": "0~1，越接近 1 表示低于下限的幅度越大"},
+    "voltage.high": {"description_zh": "焊接电压高于上限", "business_meaning": "高电压、热输入偏大或烧穿风险",
+                     "typical_trigger": "电压值 > high_threshold（Demo 默认 28V）", "severity_meaning": "0~1，越接近 1 表示高于上限的幅度越大"},
+})
 def voltage_range(value, context):
     value = float(value)
     low = float(context.get("low_threshold", 18))
@@ -24,7 +29,10 @@ def voltage_range(value, context):
     return signals
 
 
-@checker("current_drop", outputs=["current.drop"], description="检测电流瞬时跌落")
+@checker("current_drop", outputs=["current.drop"], description="检测电流瞬时跌落", signal_metadata={
+    "current.drop": {"description_zh": "焊接电流瞬时跌落超限", "business_meaning": "供电波动、电弧不稳定或热输入中断风险",
+                     "typical_trigger": "电流跌落量 >= drop_threshold（Demo 默认 35A）", "severity_meaning": "0~1，越接近 1 表示跌落越严重"},
+})
 def current_drop(value, context):
     value = float(value)
     threshold = float(context.get("drop_threshold", 35))
@@ -32,7 +40,10 @@ def current_drop(value, context):
         "severity": min(1, value / max(threshold * 2, 1)), "message": f"电流跌落 {value:g}A"}]
 
 
-@checker("sound_energy", outputs=["sound.energy_spike"], description="检测声音能量突增")
+@checker("sound_energy", outputs=["sound.energy_spike"], description="检测声音能量突增", signal_metadata={
+    "sound.energy_spike": {"description_zh": "焊接声学能量异常突增", "business_meaning": "电弧声异常、飞溅或燃烧稳定性下降",
+                           "typical_trigger": "归一化声音能量 >= energy_threshold（Demo 默认 0.72）", "severity_meaning": "0~1，数值越高表示声学异常越强"},
+})
 def sound_energy(value, context):
     value = float(value)
     threshold = float(context.get("energy_threshold", .72))
@@ -40,7 +51,10 @@ def sound_energy(value, context):
         "severity": min(1, value), "message": f"声音能量异常 {value:g}"}]
 
 
-@checker("image_confidence", outputs=["image.porosity"], description="检测图像气孔置信度")
+@checker("image_confidence", outputs=["image.porosity"], description="检测图像气孔置信度", signal_metadata={
+    "image.porosity": {"description_zh": "图像气孔识别置信度超限", "business_meaning": "视觉模型观测到气孔或孔洞外观特征",
+                       "typical_trigger": "气孔置信度 >= confidence_threshold（Demo 默认 0.76）", "severity_meaning": "0~1，越接近 1 表示气孔判定置信度越高"},
+})
 def image_confidence(value, context):
     value = float(value)
     threshold = float(context.get("confidence_threshold", .76))

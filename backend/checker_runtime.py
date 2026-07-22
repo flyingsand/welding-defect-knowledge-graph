@@ -13,12 +13,13 @@ class CheckerDefinition:
     outputs: tuple[str, ...]
     description: str
     function: object
+    signal_metadata: dict
 
 
 CHECKERS: dict[str, CheckerDefinition] = {}
 
 
-def checker(key, *, outputs, description=""):
+def checker(key, *, outputs, description="", signal_metadata=None):
     """Register a trusted function as a graph checker."""
     key = str(key or "").strip()
     output_keys = tuple(dict.fromkeys(str(item).strip() for item in outputs if str(item).strip()))
@@ -28,7 +29,11 @@ def checker(key, *, outputs, description=""):
     def decorate(function):
         if key in CHECKERS:
             raise ValueError(f"checker already registered: {key}")
-        definition = CheckerDefinition(key, output_keys, str(description), function)
+        metadata = dict(signal_metadata or {})
+        missing_metadata = [output for output in output_keys if output not in metadata]
+        if missing_metadata:
+            raise ValueError(f"signal metadata missing: {', '.join(missing_metadata)}")
+        definition = CheckerDefinition(key, output_keys, str(description), function, metadata)
         CHECKERS[key] = definition
 
         @wraps(function)
@@ -50,6 +55,28 @@ def checker_catalog():
 
 def signal_catalog():
     return sorted({output for item in CHECKERS.values() for output in item.outputs})
+
+
+def signal_catalog_details():
+    """Return the authoritative, prompt-safe catalog for every trusted output."""
+    details = []
+    for definition in sorted(CHECKERS.values(), key=lambda item: item.key):
+        for output in definition.outputs:
+            metadata = definition.signal_metadata[output]
+            details.append({
+                "key": output,
+                "description_zh": metadata["description_zh"],
+                "checker_key": definition.key,
+                "checker_description": definition.description,
+                "business_meaning": metadata["business_meaning"],
+                "typical_trigger": metadata["typical_trigger"],
+                "severity_meaning": metadata["severity_meaning"],
+                "propagation": (
+                    "仅沿 SIGNALS_TO 有向关系传播；到达节点时先应用 accepted_signals "
+                    "精确过滤，被拒绝则该节点不激活且不再向下游传播；severity 和原始 key 保持不变。"
+                ),
+            })
+    return details
 
 
 def nested_value(data, path):
