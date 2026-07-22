@@ -338,7 +338,7 @@ class LLMTruncatedError(ValueError):
     """Raised when the provider stops because max_tokens was exhausted."""
 
 
-def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters=False):
+def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters=False, external_node_ids=None):
     """Validate the LLM response before inserting it into Neo4j."""
     if not isinstance(data, dict):
         raise GraphValidationError("not_object", "AI 返回内容不是 JSON 对象")
@@ -348,6 +348,9 @@ def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters
     if not isinstance(nodes, list) or not isinstance(edges, list):
         raise GraphValidationError("missing_arrays", "AI 返回 JSON 缺少 nodes 或 edges 数组")
 
+    external_node_ids = set(external_node_ids or [])
+    signal_diagnostics = []
+    filtered_nodes = []
     for idx, node in enumerate(nodes, start=1):
         if not isinstance(node, dict):
             raise GraphValidationError("invalid_node", f"第 {idx} 个节点不是 JSON 对象")
@@ -357,19 +360,27 @@ def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters
         if not isinstance(node.get("properties", {}), dict):
             raise GraphValidationError("invalid_properties", f"节点 {node['id']} 的 properties 必须是 JSON 对象")
         node.setdefault("properties", {})
+        if node["id"] in external_node_ids:
+            signal_diagnostics.append({
+                "node_id": node["id"], "code": "protected_checker_redeclared",
+                "message": "AI 重复输出了已存在的受保护检查器；已忽略该节点副本并保留真实节点引用",
+            })
+            continue
+        filtered_nodes.append(node)
+    nodes = filtered_nodes
 
-    signal_diagnostics = []
     if validate_signal_filters:
-        signal_diagnostics = validate_ai_signal_selections(nodes)
+        signal_diagnostics.extend(validate_ai_signal_selections(nodes))
 
     node_ids = {node["id"] for node in nodes}
+    valid_endpoint_ids = node_ids | external_node_ids
     valid_edges = []
     for idx, edge in enumerate(edges, start=1):
         if not isinstance(edge, dict):
             raise GraphValidationError("invalid_edge", f"第 {idx} 条关系不是 JSON 对象")
         if not edge.get("source") or not edge.get("target") or not edge.get("type"):
             raise GraphValidationError("invalid_edge", f"第 {idx} 条关系缺少 source、target 或 type")
-        if edge["source"] not in node_ids or edge["target"] not in node_ids:
+        if edge["source"] not in valid_endpoint_ids or edge["target"] not in valid_endpoint_ids:
             if drop_invalid_edges:
                 continue
             raise GraphValidationError("missing_edge_node", f"第 {idx} 条关系引用了不存在的节点")
@@ -453,17 +464,19 @@ def generate_node_id():
     return f"node_{uuid.uuid4()}"
 
 
-def remap_graph_node_ids(graph):
+def remap_graph_node_ids(graph, external_node_ids=None):
     """Assign generated IDs to a new graph and rewrite all edge references."""
     diagnostics = list(graph.get("signal_diagnostics", []))
+    external_node_ids = set(external_node_ids or [])
     graph = normalize_graph_data({
         "nodes": [dict(node) for node in graph.get("nodes", [])],
         "edges": [dict(edge) for edge in graph.get("edges", [])],
-    })
+    }, external_node_ids=external_node_ids)
     id_map = {node["id"]: generate_node_id() for node in graph["nodes"]}
     remapped_nodes = [{**node, "id": id_map[node["id"]]} for node in graph["nodes"]]
     remapped_edges = [
-        {**edge, "source": id_map[edge["source"]], "target": id_map[edge["target"]]}
+        {**edge, "source": id_map.get(edge["source"], edge["source"]),
+         "target": id_map.get(edge["target"], edge["target"])}
         for edge in graph["edges"]
     ]
     result = {"nodes": remapped_nodes, "edges": remapped_edges}
@@ -603,11 +616,12 @@ def choose_node_name(current, candidate):
     return candidate if len(candidate) > len(current) else current
 
 
-def merge_graph_data(graphs):
+def merge_graph_data(graphs, external_node_ids=None):
     """Merge graph chunks and deduplicate semantically equivalent nodes/edges."""
     merged_nodes = {}
     merged_edges = {}
     node_key_by_id = {}
+    external_node_ids = set(external_node_ids or [])
 
     for graph in graphs:
         for node in graph.get("nodes", []):
@@ -644,19 +658,25 @@ def merge_graph_data(graphs):
         for edge in graph.get("edges", []):
             source_key = node_key_by_id.get(edge["source"])
             target_key = node_key_by_id.get(edge["target"])
-            if not source_key or not target_key or source_key == target_key:
+            source_external = edge["source"] in external_node_ids
+            target_external = edge["target"] in external_node_ids
+            if (not source_key and not source_external) or (not target_key and not target_external):
+                continue
+            if source_key and target_key and source_key == target_key:
                 continue
             props = dict(edge.get("properties", {}))
+            source_id = edge["source"] if source_external else merged_nodes[source_key]["id"]
+            target_id = edge["target"] if target_external else merged_nodes[target_key]["id"]
             edge_key = (
-                source_key,
-                target_key,
+                source_id,
+                target_id,
                 edge["type"],
                 json.dumps(props, ensure_ascii=False, sort_keys=True),
             )
             if edge_key not in merged_edges:
                 merged_edges[edge_key] = {
-                    "source": merged_nodes[source_key]["id"],
-                    "target": merged_nodes[target_key]["id"],
+                    "source": source_id,
+                    "target": target_id,
                     "type": edge["type"],
                     "properties": props,
                 }
@@ -664,7 +684,7 @@ def merge_graph_data(graphs):
     merged_graph = normalize_graph_data({
         "nodes": list(merged_nodes.values()),
         "edges": list(merged_edges.values()),
-    })
+    }, external_node_ids=external_node_ids)
     diagnostics = validate_ai_signal_selections(merged_graph["nodes"], infer_missing=False)
     if diagnostics:
         merged_graph["signal_diagnostics"] = diagnostics
@@ -973,7 +993,7 @@ def strip_json_markdown(content):
     return content
 
 
-def load_graph_json(content, drop_invalid_edges=False):
+def load_graph_json(content, drop_invalid_edges=False, external_node_ids=None):
     """Parse and normalize graph JSON returned by the LLM."""
     content = strip_json_markdown(content)
     if not content:
@@ -983,7 +1003,8 @@ def load_graph_json(content, drop_invalid_edges=False):
         data = json.loads(content)
     except json.JSONDecodeError as e:
         raise JsonParseError(f"AI 返回内容不是合法 JSON：{e.msg}", content) from e
-    return normalize_graph_data(data, drop_invalid_edges=drop_invalid_edges, validate_signal_filters=True)
+    return normalize_graph_data(data, drop_invalid_edges=drop_invalid_edges,
+                                validate_signal_filters=True, external_node_ids=external_node_ids)
 
 
 def build_signal_prompt_catalog():
@@ -1007,7 +1028,47 @@ def build_signal_prompt_catalog():
 """.format(catalog="\n".join(rows))
 
 
-def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
+def build_project_checker_context(graph):
+    """Expose real protected checker identities and routing edges to the LLM."""
+    checker_nodes = []
+    checker_ids = set()
+    outputs_by_checker = {item["key"]: item["outputs"] for item in checker_catalog()}
+    for node in graph.get("nodes", []):
+        if not is_checker_node(node):
+            continue
+        properties = node.get("properties") or {}
+        checker_ids.add(node["id"])
+        checker_nodes.append({
+            "id": node["id"], "label": node.get("label", "Checker"),
+            "name": node.get("name", node["id"]), "checker_key": properties.get("checker_key"),
+            "input_field": properties.get("input_field"),
+            "outputs": outputs_by_checker.get(properties.get("checker_key"), []),
+            "thresholds": {key: value for key, value in properties.items() if key.endswith("_threshold")},
+        })
+    routing_edges = [
+        {"source": edge["source"], "target": edge["target"], "type": "SIGNALS_TO"}
+        for edge in graph.get("edges", [])
+        if edge.get("type") == "SIGNALS_TO" and (edge.get("source") in checker_ids or edge.get("target") in checker_ids)
+    ]
+    return {"checker_nodes": checker_nodes, "signals_to_edges": routing_edges,
+            "external_node_ids": sorted(checker_ids)}
+
+
+def build_checker_context_prompt(checker_context):
+    if not checker_context or not checker_context.get("checker_nodes"):
+        return "当前项目没有可引用的已注册检查器节点。"
+    return f"""当前项目已存在的受保护检查器上下文：
+{json.dumps({"checker_nodes": checker_context["checker_nodes"], "signals_to_edges": checker_context.get("signals_to_edges", [])}, ensure_ascii=False)}
+
+强制要求：
+- 上述检查器已存在，不得在 nodes 中重新生成、复制或改名，不得修改其受保护属性。
+- 新节点语义与某检查器 outputs 匹配时，使用其真实 id 作为 edge.source，新节点 id 作为 target，关系 type 必须是 SIGNALS_TO。
+- 只有实际信号传播用 SIGNALS_TO；CAN_DETECT/HAS_FEATURE 等知识语义关系可并存，不得用它们替代已明确的信号链路。
+- edges 可引用上述检查器真实 id，它们无需出现在本次输出的 nodes 数组中。
+"""
+
+
+def build_extraction_prompts(text, schema_def=None, repair_instruction=None, checker_context=None):
     """Build extraction prompts for graph JSON."""
     schema_instruction = "未提供额外图谱定义，请优先使用系统提示中的焊接缺陷检测知识图谱类型。"
     if schema_def and schema_def.strip():
@@ -1021,6 +1082,8 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None):
     system_prompt = f"""你是焊接缺陷检测知识图谱构建专家。请从用户文本中抽取实体和关系，并严格返回 JSON，不要输出解释性文字。
 
 {build_signal_prompt_catalog()}
+
+{build_checker_context_prompt(checker_context)}
 
 实体类型优先使用：
 - WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
@@ -1139,12 +1202,13 @@ def request_json_repair(client, model, content, error_message):
     return choice.message.content
 
 
-def request_graph_extraction(client, model, text, schema_def=None, repair_instruction=None):
+def request_graph_extraction(client, model, text, schema_def=None, repair_instruction=None, checker_context=None):
     """Ask the LLM for graph JSON once."""
     system_prompt, user_prompt = build_extraction_prompts(
         text,
         schema_def,
         repair_instruction=repair_instruction,
+        checker_context=checker_context,
     )
     max_tokens = int(os.getenv("LLM_MAX_TOKENS", "12000"))
 
@@ -1164,7 +1228,7 @@ def request_graph_extraction(client, model, text, schema_def=None, repair_instru
     return choice.message.content
 
 
-def extract_entities_single_pass(text, schema_def=None, client=None, model=None, llm_config=None):
+def extract_entities_single_pass(text, schema_def=None, client=None, model=None, llm_config=None, checker_context=None):
     """Extract one bounded text window with error-specific recovery."""
     max_chars = 5000
     if len(text) > max_chars:
@@ -1176,16 +1240,19 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
         if client is None:
             client = get_openai_client(llm_config)
         try:
-            content = request_graph_extraction(client, model, text, schema_def)
-            return load_graph_json(content)
+            request_kwargs = {"checker_context": checker_context} if checker_context else {}
+            content = request_graph_extraction(client, model, text, schema_def, **request_kwargs)
+            external_ids = (checker_context or {}).get("external_node_ids", [])
+            return load_graph_json(content, external_node_ids=external_ids)
         except JsonParseError as parse_error:
             print(f"LLM extraction repairing JSON: {parse_error}")
             repaired = request_json_repair(client, model, parse_error.content, str(parse_error))
-            return load_graph_json(repaired)
+            return load_graph_json(repaired, external_node_ids=(checker_context or {}).get("external_node_ids", []))
         except GraphValidationError as validation_error:
             if validation_error.code == "missing_edge_node":
                 print(f"LLM extraction dropping invalid edges: {validation_error}")
-                return load_graph_json(content, drop_invalid_edges=True)
+                return load_graph_json(content, drop_invalid_edges=True,
+                                       external_node_ids=(checker_context or {}).get("external_node_ids", []))
             print(f"LLM extraction retrying with validation guidance: {validation_error}")
             repaired_content = request_graph_extraction(
                 client,
@@ -1197,8 +1264,9 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
                     "请重新抽取，并确保所有节点字段完整、properties 为对象、"
                     "每条关系的 source/target 都在 nodes 中声明。"
                 ),
+                **({"checker_context": checker_context} if checker_context else {}),
             )
-            return load_graph_json(repaired_content)
+            return load_graph_json(repaired_content, external_node_ids=(checker_context or {}).get("external_node_ids", []))
         except LLMTruncatedError as truncated_error:
             print(f"LLM extraction retrying with shorter input: {truncated_error}")
             shorter_text = text[:3000] + ("\n...(truncated)" if len(text) > 3000 else "")
@@ -1208,15 +1276,16 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
                 shorter_text,
                 schema_def,
                 repair_instruction="上一次输出被截断。请保持 JSON 完整，properties 简洁，优先保留文本中最明确的信息。",
+                **({"checker_context": checker_context} if checker_context else {}),
             )
-            return load_graph_json(content)
+            return load_graph_json(content, external_node_ids=(checker_context or {}).get("external_node_ids", []))
     except Exception as e:
         print(f"LLM extraction error: {e}")
         traceback.print_exc()
         raise RuntimeError(f"AI 抽取失败：{e}") from e
 
 
-def extract_entities_with_llm(text, schema_def=None, llm_config=None):
+def extract_entities_with_llm(text, schema_def=None, llm_config=None, checker_context=None):
     """Use LLM to extract entities and relationships from text."""
     chunk_chars = int(os.getenv("LLM_CHUNK_CHARS", "5000"))
     overlap_chars = int(os.getenv("LLM_CHUNK_OVERLAP_CHARS", "300"))
@@ -1224,8 +1293,9 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None):
     chunk_concurrency = int(os.getenv("LLM_CHUNK_CONCURRENCY", "3"))
 
     if len(text) <= chunk_chars:
-        graph = extract_entities_single_pass(text, schema_def, llm_config=llm_config)
-        return remap_graph_node_ids(graph)
+        graph = extract_entities_single_pass(text, schema_def, llm_config=llm_config,
+                                             checker_context=checker_context)
+        return remap_graph_node_ids(graph, (checker_context or {}).get("external_node_ids", []))
 
     chunks = split_text_chunks(
         text,
@@ -1245,6 +1315,7 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None):
                 None,
                 model,
                 llm_config=llm_config,
+                checker_context=checker_context,
             )
         except Exception as e:
             raise RuntimeError(f"分块 {idx}/{len(chunks)} 抽取失败：{e}") from e
@@ -1260,7 +1331,8 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None):
             graphs_by_idx[idx] = graph
 
     graphs = [graphs_by_idx[idx] for idx in sorted(graphs_by_idx)]
-    return remap_graph_node_ids(merge_graph_data(graphs))
+    external_ids = (checker_context or {}).get("external_node_ids", [])
+    return remap_graph_node_ids(merge_graph_data(graphs, external_ids), external_ids)
 
 
 # ── Neo4j Graph Operations ─────────────────────────────
@@ -1802,7 +1874,10 @@ def upload_file(pid):
             raise ValueError("File content is empty")
 
         # Extract with LLM
-        graph_data = extract_entities_with_llm(text, schema_def, llm_config or None)
+        checker_context = build_project_checker_context(get_graph_data(pid))
+        graph_data = extract_entities_with_llm(
+            text, schema_def, llm_config or None, checker_context=checker_context,
+        )
 
         # Do not write to Neo4j until the user has reviewed the candidates.
         node_count = len(graph_data.get("nodes", []))
@@ -1848,7 +1923,10 @@ def confirm_upload(pid, uid):
 
     try:
         payload = request.get_json(silent=True) or {}
-        graph_data = normalize_graph_data(payload.get("graph_data"))
+        checker_context = build_project_checker_context(get_graph_data(pid))
+        graph_data = normalize_graph_data(
+            payload.get("graph_data"), external_node_ids=checker_context["external_node_ids"],
+        )
         node_count, edge_count = insert_graph_data(pid, graph_data)
 
         db = get_db()

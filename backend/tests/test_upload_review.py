@@ -20,7 +20,8 @@ def test_upload_returns_review_candidates_without_inserting(
     prepare_review_db(app_module, monkeypatch, tmp_path)
     monkeypatch.setattr(app_module, "UPLOAD_DIR", str(tmp_path))
     monkeypatch.setattr(app_module, "parse_file", lambda path: "气孔可通过视觉检测识别")
-    monkeypatch.setattr(app_module, "extract_entities_with_llm", lambda *args: sample_graph)
+    monkeypatch.setattr(app_module, "get_graph_data", lambda project_id: {"nodes": [], "edges": []})
+    monkeypatch.setattr(app_module, "extract_entities_with_llm", lambda *args, **kwargs: sample_graph)
     inserted = []
     monkeypatch.setattr(app_module, "insert_graph_data", lambda *args: inserted.append(args))
 
@@ -50,6 +51,7 @@ def test_confirm_upload_inserts_only_reviewed_graph(
     db.close()
     approved = {"nodes": [sample_graph["nodes"][0]], "edges": []}
     inserted = []
+    monkeypatch.setattr(app_module, "get_graph_data", lambda project_id: {"nodes": [], "edges": []})
 
     def fake_insert(project_id, graph_data):
         inserted.append((project_id, graph_data))
@@ -84,6 +86,7 @@ def test_confirm_upload_rejects_relationship_to_removed_node(
     db.commit()
     db.close()
     invalid_graph = {"nodes": [sample_graph["nodes"][0]], "edges": sample_graph["edges"]}
+    monkeypatch.setattr(app_module, "get_graph_data", lambda project_id: {"nodes": [], "edges": []})
 
     response = app_module.app.test_client().post(
         "/api/projects/project-1/uploads/upload-1/confirm",

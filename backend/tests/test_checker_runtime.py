@@ -58,6 +58,40 @@ def test_existing_unfiltered_node_remains_backward_compatible(app_module):
     assert "accepted_signals" not in graph["nodes"][0]["properties"]
 
 
+def test_project_checker_context_is_in_extraction_prompt_and_reuses_real_id(app_module):
+    graph = {
+        "nodes": [{"id": "checker_voltage_real", "label": "Checker", "name": "电压检查器",
+                   "properties": {"checker_key": "voltage_range", "input_field": "voltage.value",
+                                  "low_threshold": 18, "high_threshold": 28}}],
+        "edges": [],
+    }
+    context = app_module.build_project_checker_context(graph)
+    prompt, _ = app_module.build_extraction_prompts("低电压异常", checker_context=context)
+    assert "checker_voltage_real" in prompt
+    assert '"outputs": ["voltage.low", "voltage.high"]' in prompt
+    assert "不得在 nodes 中重新生成" in prompt
+    assert "edge.source" in prompt
+
+    parsed = app_module.load_graph_json(
+        '{"nodes":[{"id":"low","label":"Anomaly","name":"低电压异常","properties":{}}],'
+        '"edges":[{"source":"checker_voltage_real","target":"low","type":"SIGNALS_TO","properties":{}}]}',
+        external_node_ids=context["external_node_ids"],
+    )
+    remapped = app_module.remap_graph_node_ids(parsed, context["external_node_ids"])
+    assert remapped["edges"][0]["source"] == "checker_voltage_real"
+    assert remapped["edges"][0]["target"] == remapped["nodes"][0]["id"]
+
+    duplicate = app_module.load_graph_json(
+        '{"nodes":['
+        '{"id":"checker_voltage_real","label":"Checker","name":"伪造检查器","properties":{"checker_key":"fake"}},'
+        '{"id":"low","label":"Anomaly","name":"低电压异常","properties":{}}],'
+        '"edges":[{"source":"checker_voltage_real","target":"low","type":"SIGNALS_TO","properties":{}}]}',
+        external_node_ids=context["external_node_ids"],
+    )
+    assert [node["id"] for node in duplicate["nodes"]] == ["low"]
+    assert duplicate["signal_diagnostics"][0]["code"] == "protected_checker_redeclared"
+
+
 def test_demo_models_data_types_without_propagating_over_feed_edges():
     data_nodes = [node for node in INTERACTIVE_DEMO_GRAPH["nodes"] if node["label"] == "DataType"]
     feed_edges = [edge for edge in INTERACTIVE_DEMO_GRAPH["edges"] if edge["type"] == "FEEDS_CHECKER"]
