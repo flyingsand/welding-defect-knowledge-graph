@@ -210,6 +210,22 @@ def project_signal_path_or_default(project_id, requested_path):
     return normalize_signal_code_path(value, require_file=True)
 
 
+def list_signal_source_files():
+    """List selectable Python files without exposing paths outside SIGNAL_SOURCE_ROOT."""
+    root = Path(SIGNAL_SOURCE_ROOT).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    files = []
+    for candidate in root.rglob("*.py"):
+        try:
+            resolved = candidate.resolve()
+            relative = resolved.relative_to(root)
+        except (OSError, ValueError):
+            continue
+        if resolved.is_file() and "__pycache__" not in relative.parts:
+            files.append(relative.as_posix())
+    return sorted(set(files))
+
+
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -2201,6 +2217,20 @@ def update_project(pid):
     db.commit()
     db.close()
     return jsonify({"status": "updated", "signal_code_path": signal_code_path})
+
+
+@app.route("/api/projects/<pid>/signal-source-files", methods=["GET"])
+def get_signal_source_files(pid):
+    try:
+        ensure_project_exists(pid)
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+    current_path = project_signal_code_path(pid)
+    return jsonify({
+        "root_label": "SIGNAL_SOURCE_ROOT",
+        "current_path": current_path,
+        "files": list_signal_source_files(),
+    })
 
 
 @app.route("/api/projects/<pid>", methods=["DELETE"])

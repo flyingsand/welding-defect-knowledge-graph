@@ -11,6 +11,8 @@ export const createProject = (data: any) => api.post('/projects', data)
 export const getProject = (id: string) => api.get(`/projects/${id}`)
 export const updateProject = (id: string, data: any) => api.put(`/projects/${id}`, data)
 export const deleteProject = (id: string) => api.delete(`/projects/${id}`)
+export const getSignalSourceFiles = (id: string) =>
+  api.get(`/projects/${id}/signal-source-files`)
 
 // ── Upload ──
 export const uploadFile = (projectId: string, formData: FormData) =>

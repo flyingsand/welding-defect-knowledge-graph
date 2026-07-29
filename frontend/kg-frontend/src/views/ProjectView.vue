@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import {
   getProject,
   updateProject,
+  getSignalSourceFiles,
   uploadFile,
   confirmUpload,
   getGraph,
@@ -77,6 +78,10 @@ const activeTab = ref('graph')
 const schemaDefEdit = ref('')
 const signalCodePath = ref('')
 const signalPathSaving = ref(false)
+const showSignalFileDialog = ref(false)
+const signalFilesLoading = ref(false)
+const signalSourceFiles = ref<string[]>([])
+const selectedSignalSourceFile = ref('')
 const showSchemaDialog = ref(false)
 const showReviewDialog = ref(false)
 const reviewSubmitting = ref(false)
@@ -407,6 +412,29 @@ async function saveSignalCodePath() {
   } finally {
     signalPathSaving.value = false
   }
+}
+
+async function openSignalFilePicker() {
+  signalFilesLoading.value = true
+  showSignalFileDialog.value = true
+  selectedSignalSourceFile.value = signalCodePath.value
+  try {
+    const res = await getSignalSourceFiles(projectId.value)
+    signalSourceFiles.value = res.data.files || []
+  } catch (e: any) {
+    ElMessage.error('加载 Checker 文件列表失败：' + (e.response?.data?.error || e.message))
+  } finally {
+    signalFilesLoading.value = false
+  }
+}
+
+function confirmSignalFileSelection() {
+  if (!selectedSignalSourceFile.value) {
+    ElMessage.warning('请选择一个 Python 文件')
+    return
+  }
+  signalCodePath.value = selectedSignalSourceFile.value
+  showSignalFileDialog.value = false
 }
 
 const managedCheckerProperties = new Set([
@@ -858,7 +886,11 @@ onUnmounted(stopCheckerFlow)
                 <el-input
                   v-model="signalCodePath"
                   placeholder="相对路径，如 project_a/signals.py"
-                />
+                >
+                  <template #append>
+                    <el-button @click="openSignalFilePicker">选择文件</el-button>
+                  </template>
+                </el-input>
                 <span class="form-help">路径相对于后端 SIGNAL_SOURCE_ROOT；AI Checker 的 Adapter 将写入该文件。</span>
                 <el-button type="primary" :loading="signalPathSaving" @click="saveSignalCodePath">
                   保存代码地址
@@ -1071,6 +1103,36 @@ onUnmounted(stopCheckerFlow)
         <el-form-item label="Properties"><div class="property-editor"><div v-for="(row, index) in nodeForm.properties" :key="index" class="property-row"><el-input v-model="row.key" placeholder="属性名" /><el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="文本列表" value="string_list" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select><el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select><el-input v-else v-model="row.value" :placeholder="row.type === 'string_list' ? '逗号分隔，如 voltage.low, current.drop' : '属性值'" /><el-button text type="danger" @click="nodeForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button></div><el-button text type="primary" @click="addProperty(nodeForm.properties)"><el-icon><Plus /></el-icon>添加属性</el-button></div></el-form-item>
       </el-form>
       <template #footer><el-button @click="showNodeDialog = false">取消</el-button><el-button type="primary" :loading="graphCrudSubmitting" @click="submitCreateNode">创建节点</el-button></template>
+    </el-dialog>
+
+    <el-dialog v-model="showSignalFileDialog" title="选择 Checker Python 脚本" width="620px">
+      <el-alert
+        title="仅显示后端 SIGNAL_SOURCE_ROOT 目录内的 Python 文件"
+        type="info"
+        :closable="false"
+        show-icon
+      />
+      <div class="signal-file-picker" v-loading="signalFilesLoading">
+        <el-empty
+          v-if="!signalFilesLoading && signalSourceFiles.length === 0"
+          description="目录内没有可选的 Python 文件"
+          :image-size="56"
+        />
+        <el-radio-group v-else v-model="selectedSignalSourceFile" class="signal-file-list">
+          <el-radio
+            v-for="file in signalSourceFiles"
+            :key="file"
+            :value="file"
+            border
+          >
+            {{ file }}
+          </el-radio>
+        </el-radio-group>
+      </div>
+      <template #footer>
+        <el-button @click="showSignalFileDialog = false">取消</el-button>
+        <el-button type="primary" @click="confirmSignalFileSelection">选择此文件</el-button>
+      </template>
     </el-dialog>
 
     <el-dialog v-model="showRelationshipDialog" title="新增关系" width="560px">
@@ -1356,6 +1418,25 @@ onUnmounted(stopCheckerFlow)
   gap: 8px;
   padding-bottom: 12px;
   border-bottom: 1px solid #ebeef5;
+}
+
+.signal-file-picker {
+  min-height: 160px;
+  margin-top: 16px;
+}
+
+.signal-file-list {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  width: 100%;
+  gap: 8px;
+}
+
+.signal-file-list :deep(.el-radio) {
+  width: 100%;
+  margin-right: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 .right-panel {

@@ -48,6 +48,21 @@ def test_project_gets_an_independent_default_checker_script(app_module, monkeypa
     assert "Project Checker adapters" in (root / first).read_text(encoding="utf-8")
 
 
+def test_signal_source_picker_lists_only_python_files_inside_root(
+    app_module, monkeypatch, tmp_path
+):
+    root = tmp_path / "signals"
+    (root / "project-a").mkdir(parents=True)
+    (root / "project-a" / "checkers.py").write_text("# checker\n", encoding="utf-8")
+    (root / "project-a" / "notes.txt").write_text("notes\n", encoding="utf-8")
+    outside = tmp_path / "outside.py"
+    outside.write_text("# outside\n", encoding="utf-8")
+    (root / "linked.py").symlink_to(outside)
+    monkeypatch.setattr(app_module, "SIGNAL_SOURCE_ROOT", str(root))
+
+    assert app_module.list_signal_source_files() == ["project-a/checkers.py"]
+
+
 def test_ai_checker_metadata_is_structured_and_unique(app_module):
     node = checker_node()
     app_module.validate_ai_checker_nodes([node])
