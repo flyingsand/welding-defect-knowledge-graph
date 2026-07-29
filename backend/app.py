@@ -537,25 +537,6 @@ SIGNAL_SEMANTIC_TERMS = {
     "image.porosity": ("图像气孔", "视觉气孔", "气孔图像", "孔洞外观"),
 }
 
-SUGGESTED_SIGNAL_TERMS = {
-    "weld.deviation": ("焊偏",),
-    "weld.undercut": ("咬边",),
-    "weld.lack_of_penetration": ("未焊透",),
-    "weld.lack_of_fusion": ("未熔合",),
-    "weld.slag_inclusion": ("夹渣",),
-    "wire.sticking": ("卡丝",),
-    "weld.overlap": ("焊瘤",),
-    "weld.poor_formation": ("成形不好",),
-    "weld.hot_crack": ("热裂纹",),
-    "current.mean": ("平均电流",),
-    "voltage.mean": ("平均电压",),
-    "current.std": ("电流标准差",),
-    "voltage.std": ("电压标准差",),
-    "sound.rms": ("声音均方根",),
-    "image.gray_difference": ("左右灰度差值", "灰度差值"),
-}
-
-
 def infer_accepted_signals(node):
     """Conservatively map an AI-created node's explicit semantics to stable keys."""
     if node.get("label") not in {"ProcessFactor", "Feature", "Anomaly", "WeldingDefect", "Entity"}:
@@ -568,21 +549,18 @@ def infer_accepted_signals(node):
     return matches
 
 
-def infer_suggested_signals(node):
-    """Propose stable future keys without pretending a Checker exists today."""
-    if node.get("label") not in {"ProcessFactor", "Feature", "Anomaly", "WeldingDefect", "Entity"}:
-        return []
-    properties = node.get("properties") or {}
-    text = " ".join(str(value) for value in (
-        node.get("name", ""), properties.get("description", ""), properties.get("business_meaning", "")
-    )).lower()
-    return [key for key, terms in SUGGESTED_SIGNAL_TERMS.items()
-            if any(term.lower() in text for term in terms)]
-
-
 def validate_ai_signal_selections(nodes, infer_missing=True):
     """Validate each AI node independently so one bad filter never drops a batch."""
     known = set(signal_catalog())
+    # A Checker created in the same AI batch is not registered until the backend
+    # restarts, but its declared outputs are valid review-time signal sources.
+    for candidate in nodes:
+        if candidate.get("label") != "Checker":
+            continue
+        outputs = (candidate.get("properties") or {}).get("outputs")
+        if isinstance(outputs, list):
+            known.update(key for key in outputs if isinstance(key, str))
+
     diagnostics = []
     for node in nodes:
         properties = node.get("properties") or {}
@@ -595,15 +573,9 @@ def validate_ai_signal_selections(nodes, infer_missing=True):
             if inferred:
                 properties["accepted_signals"] = inferred
                 properties["accepted_signals_reason"] = "根据节点名称/描述中的明确业务语义与信号目录精确匹配"
-            elif node.get("label") in {"ProcessFactor", "Feature", "Anomaly", "WeldingDefect", "Entity"}:
-                suggested = infer_suggested_signals(node)
-                if suggested:
-                    properties["accepted_signals"] = suggested
-                    properties["accepted_signals_reason"] = "根据节点语义生成待补全 Checker 的建议信号 key"
-                else:
-                    diagnostics.append({"node_id": node_id, "code": "uncertain_signal_selection",
-                                        "message": "语义不足，accepted_signals 保持未配置"})
             if "accepted_signals" not in properties:
+                # Missing accepted_signals is the documented "receive all"
+                # default, not an uncertainty that requires user action.
                 continue
         accepted = properties.get("accepted_signals")
         if not isinstance(accepted, list) or any(not isinstance(key, str) for key in accepted):
@@ -1499,13 +1471,13 @@ def build_signal_prompt_catalog():
     return """当前已实现 Checker 的受信任信号目录：
 {catalog}
 
-精确过滤与待补全协议：
+精确过滤协议：
 - 节点未配置 properties.accepted_signals：接收全部信号。
 - accepted_signals=[]：拒绝全部信号。
 - 非空数组：仅接收与数组中稳定 key 精确相等的信号。
 - 不匹配信号不激活节点，也不再沿该节点继续传播。
 - 禁止通配符、正则、表达式或任意代码。
-- 目录外但业务上必要的稳定 key 可以先写入 accepted_signals；系统会将其列为待补全 Checker 建议。没有 Checker 发射该 key 时不会激活节点，也不会造成运行错误。
+- 不要仅凭节点名称猜测或虚构目录外信号。只有同时创建了能够发射该 key 的 Checker 候选时，才可在下游节点中使用目录外 key。
 """.format(catalog="\n".join(rows))
 
 
@@ -1640,7 +1612,7 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 10. Feature 是重要实体类型，图像表现、波形异常、频谱特征、统计指标、异常分数、AUC、阈值规则等都应优先作为 Feature 节点。
 11. 不要编造输入文本之外的具体实验数值。
 12. 关系的 source 和 target 必须引用本次 nodes 中声明的节点 id，或上方既有检查器/DataType 的真实 id。
-13. 对新生成的 ProcessFactor、Feature、Anomaly、WeldingDefect 下游节点，按名称、类型、description 和业务含义从目录自动选择应读取的信号，将 key 数组写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。
+13. 对新生成的 ProcessFactor、Feature、Anomaly、WeldingDefect 下游节点，只有能从受信任目录精确匹配信号，或本次同时创建了发射该 key 的 Checker 时，才写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。无法精确确定时省略该属性（表示接收全部），不要仅凭节点名称猜测或虚构信号。
 14. 当前目录没有所需信号、且文本明确给出了输入模态与要检测的业务条件时，应创建新的 Checker 节点。checker_key 使用小写稳定标识；input_field 为点分隔输入路径；input_type 只能是 string、float、int、bool、json；outputs 为稳定信号 key 数组；implementation_spec 用中文明确说明开发者必须实现的条件、输出和严重度含义。
 15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。
 16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。信号表达工艺状态时，必须优先连接 ProcessFactor，再由 ProcessFactor 连接 Feature、Anomaly 或 WeldingDefect。
@@ -1672,7 +1644,7 @@ def build_json_repair_prompts(content, error_message):
     system_prompt = f"""你是 JSON 修复器。请只修复输入中的 JSON，使其成为合法的知识图谱 JSON 对象，不要新增输入中没有的知识。
 
 {build_signal_prompt_catalog()}
-修复时 accepted_signals 必须保留为稳定 key 字符串数组。目录外但业务语义明确的 key 可以保留，系统会将其列入待补全 Checker 建议；语义确实不确定时才删除该属性。
+修复时 accepted_signals 必须是稳定 key 字符串数组。目录外 key 只有在同一 JSON 中存在能够发射该 key 的 Checker 节点时才可保留；无法精确确定时删除该属性（表示接收全部），不要仅凭节点名称猜测信号。
 
 返回格式必须为：
 {

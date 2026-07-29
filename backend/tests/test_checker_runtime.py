@@ -90,7 +90,7 @@ def test_unknown_ai_signal_is_diagnosed_without_dropping_batch(app_module):
     assert graph["signal_suggestions"][0]["checker_key"] == "voltage_magic_checker"
 
 
-def test_missing_checker_signals_are_suggested_from_domain_semantics(app_module):
+def test_missing_signal_filter_is_valid_and_does_not_invent_checker_signals(app_module):
     graph = app_module.load_graph_json(
         '{"nodes": ['
         '{"id":"undercut","label":"WeldingDefect","name":"咬边","properties":{}},'
@@ -99,10 +99,61 @@ def test_missing_checker_signals_are_suggested_from_domain_semantics(app_module)
         '], "edges": [{"source":"current_std","target":"undercut","type":"SIGNALS_TO","properties":{}}]}'
     )
     nodes = {node["id"]: node for node in graph["nodes"]}
-    assert nodes["undercut"]["properties"]["accepted_signals"] == ["weld.undercut"]
-    assert nodes["current_std"]["properties"]["accepted_signals"] == ["current.std"]
+    assert "accepted_signals" not in nodes["undercut"]["properties"]
+    assert "accepted_signals" not in nodes["current_std"]["properties"]
     assert "accepted_signals" not in nodes["speed"]["properties"]
-    assert {item["signal_key"] for item in graph["signal_suggestions"]} == {"weld.undercut", "current.std"}
+    assert "signal_diagnostics" not in graph
+    assert "signal_suggestions" not in graph
+
+
+def test_new_checker_outputs_are_known_during_ai_review(app_module):
+    graph = app_module.normalize_graph_data(
+        {
+            "nodes": [
+                {
+                    "id": "wire_data",
+                    "label": "DataType",
+                    "name": "送丝速度",
+                    "properties": {},
+                },
+                {
+                    "id": "wire_checker",
+                    "label": "Checker",
+                    "name": "卡丝检查器",
+                    "properties": {
+                        "checker_key": "wire_sticking_checker",
+                        "input_field": "wire.speed",
+                        "input_type": "float",
+                        "outputs": ["wire.sticking"],
+                        "implementation_spec": "检测送丝速度异常并输出严重度",
+                    },
+                },
+                {
+                    "id": "wire_factor",
+                    "label": "ProcessFactor",
+                    "name": "卡丝",
+                    "properties": {"accepted_signals": ["wire.sticking"]},
+                },
+            ],
+            "edges": [
+                {
+                    "source": "wire_data",
+                    "target": "wire_checker",
+                    "type": "FEEDS_CHECKER",
+                    "properties": {},
+                },
+                {
+                    "source": "wire_checker",
+                    "target": "wire_factor",
+                    "type": "SIGNALS_TO",
+                    "properties": {},
+                },
+            ],
+        },
+        validate_signal_filters=True,
+    )
+    assert graph["nodes"][2]["properties"]["accepted_signals"] == ["wire.sticking"]
+    assert "signal_diagnostics" not in graph
 
 
 def test_existing_unfiltered_node_remains_backward_compatible(app_module):
