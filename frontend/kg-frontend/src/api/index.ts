@@ -13,6 +13,10 @@ export const updateProject = (id: string, data: any) => api.put(`/projects/${id}
 export const deleteProject = (id: string) => api.delete(`/projects/${id}`)
 export const getSignalSourceFiles = (id: string) =>
   api.get(`/projects/${id}/signal-source-files`)
+export const getCheckerTodos = (id: string) =>
+  api.get(`/projects/${id}/checker-todos`)
+export const deleteCheckerTodo = (id: string, todoId: string) =>
+  api.delete(`/projects/${id}/checker-todos/${encodeURIComponent(todoId)}`)
 
 // ── Upload ──
 export const uploadFile = (projectId: string, formData: FormData) =>

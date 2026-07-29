@@ -171,6 +171,25 @@ def init_db():
             FOREIGN KEY (project_id) REFERENCES projects(id)
         )
     """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS checker_todos (
+            id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            upload_id TEXT,
+            node_id TEXT NOT NULL,
+            checker_key TEXT NOT NULL,
+            name TEXT NOT NULL,
+            input_field TEXT NOT NULL,
+            input_type TEXT NOT NULL,
+            outputs_json TEXT NOT NULL,
+            implementation_spec TEXT NOT NULL,
+            adapter_code_path TEXT,
+            adapter_preview TEXT,
+            created_at TEXT NOT NULL,
+            UNIQUE(upload_id, node_id),
+            FOREIGN KEY (project_id) REFERENCES projects(id)
+        )
+    """)
     conn.commit()
     conn.close()
 
@@ -768,6 +787,80 @@ def add_adapter_previews(project_id, graph):
         node["adapter_preview"] = build_adapter_source(project_id, node)
         node["adapter_code_path"] = code_path
     return graph
+
+
+def save_checker_todos(project_id, upload_id, graph):
+    """Persist AI Checker candidates independently from the review dialog."""
+    now = datetime.utcnow().isoformat()
+    db = get_db()
+    saved = 0
+    for node in graph.get("nodes", []):
+        if node.get("label") != "Checker":
+            continue
+        properties = node.get("properties") or {}
+        db.execute(
+            "INSERT OR REPLACE INTO checker_todos "
+            "(id, project_id, upload_id, node_id, checker_key, name, input_field, input_type, "
+            "outputs_json, implementation_spec, adapter_code_path, adapter_preview, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                str(uuid.uuid4()), project_id, upload_id, node["id"],
+                properties["checker_key"], node.get("name", properties["checker_key"]),
+                properties["input_field"], properties.get("input_type", "json"),
+                json.dumps(properties["outputs"], ensure_ascii=False),
+                properties["implementation_spec"], node.get("adapter_code_path", ""),
+                node.get("adapter_preview", ""), now,
+            ),
+        )
+        saved += 1
+    db.commit()
+    db.close()
+    return saved
+
+
+def list_checker_todos(project_id):
+    db = get_db()
+    rows = db.execute(
+        "SELECT * FROM checker_todos WHERE project_id=? ORDER BY created_at DESC",
+        (project_id,),
+    ).fetchall()
+    db.close()
+    todos = []
+    for row in rows:
+        item = dict(row)
+        item["outputs"] = json.loads(item.pop("outputs_json"))
+        todos.append(item)
+    return todos
+
+
+def delete_checker_todo(project_id, todo_id):
+    db = get_db()
+    cursor = db.execute(
+        "DELETE FROM checker_todos WHERE id=? AND project_id=?",
+        (todo_id, project_id),
+    )
+    db.commit()
+    deleted = cursor.rowcount
+    db.close()
+    if not deleted:
+        raise LookupError("Checker TODO 不存在")
+
+
+def delete_confirmed_checker_todos(project_id, upload_id, graph):
+    node_ids = [
+        node["id"] for node in graph.get("nodes", []) if node.get("label") == "Checker"
+    ]
+    if not node_ids:
+        return
+    placeholders = ",".join("?" for _ in node_ids)
+    db = get_db()
+    db.execute(
+        f"DELETE FROM checker_todos WHERE project_id=? AND upload_id=? "
+        f"AND node_id IN ({placeholders})",
+        [project_id, upload_id, *node_ids],
+    )
+    db.commit()
+    db.close()
 
 
 def replace_managed_adapter(source, project_id, checker_key, block):
@@ -2260,10 +2353,30 @@ def get_signal_source_files(pid):
     })
 
 
+@app.route("/api/projects/<pid>/checker-todos", methods=["GET"])
+def get_checker_todos(pid):
+    try:
+        ensure_project_exists(pid)
+        return jsonify({"todos": list_checker_todos(pid)})
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
+@app.route("/api/projects/<pid>/checker-todos/<todo_id>", methods=["DELETE"])
+def remove_checker_todo(pid, todo_id):
+    try:
+        ensure_project_exists(pid)
+        delete_checker_todo(pid, todo_id)
+        return jsonify({"status": "deleted", "todo_id": todo_id})
+    except LookupError as exc:
+        return jsonify({"error": str(exc)}), 404
+
+
 @app.route("/api/projects/<pid>", methods=["DELETE"])
 def delete_project(pid):
     clear_project_graph(pid)
     db = get_db()
+    db.execute("DELETE FROM checker_todos WHERE project_id=?", (pid,))
     db.execute("DELETE FROM upload_history WHERE project_id=?", (pid,))
     db.execute("DELETE FROM projects WHERE id=?", (pid,))
     db.commit()
@@ -2327,6 +2440,7 @@ def upload_file(pid):
             text, schema_def, llm_config or None, checker_context=checker_context,
         )
         add_adapter_previews(pid, graph_data)
+        checker_todo_count = save_checker_todos(pid, uid, graph_data)
 
         # Do not write to Neo4j until the user has reviewed the candidates.
         node_count = len(graph_data.get("nodes", []))
@@ -2346,6 +2460,7 @@ def upload_file(pid):
             "edge_count": edge_count,
             "status": "awaiting_review",
             "graph_data": graph_data,
+            "checker_todo_count": checker_todo_count,
         })
     except Exception as e:
         traceback.print_exc()
@@ -2383,6 +2498,7 @@ def confirm_upload(pid, uid):
         )
         node_count, edge_count = insert_graph_data(pid, graph_data)
         adapter_results = write_confirmed_adapters(pid, graph_data)
+        delete_confirmed_checker_todos(pid, uid, graph_data)
 
         db = get_db()
         db.execute(

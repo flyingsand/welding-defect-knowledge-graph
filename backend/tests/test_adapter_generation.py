@@ -63,6 +63,43 @@ def test_signal_source_picker_lists_only_python_files_inside_root(
     assert app_module.list_signal_source_files() == ["project-a/checkers.py"]
 
 
+def test_checker_todos_survive_review_close_and_clear_only_confirmed_nodes(
+    app_module, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(app_module, "DB_PATH", str(tmp_path / "todos.db"))
+    monkeypatch.setattr(app_module, "SIGNAL_SOURCE_ROOT", str(tmp_path / "signals"))
+    app_module.init_db()
+    db = app_module.get_db()
+    db.execute(
+        "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?,?,?,?)",
+        ("project-1", "Project", "now", "now"),
+    )
+    db.commit()
+    db.close()
+
+    first = checker_node()
+    first["adapter_code_path"] = "projects/project-1/checkers.py"
+    first["adapter_preview"] = "# adapter one"
+    second = checker_node("temperature_drop_checker")
+    second["id"] = "checker-second"
+    second["name"] = "温度下降检查器"
+    second["adapter_preview"] = "# adapter two"
+    graph = {"nodes": [first, second], "edges": []}
+
+    assert app_module.save_checker_todos("project-1", "upload-1", graph) == 2
+    assert {item["checker_key"] for item in app_module.list_checker_todos("project-1")} == {
+        "temperature_spike_checker", "temperature_drop_checker",
+    }
+
+    app_module.delete_confirmed_checker_todos(
+        "project-1", "upload-1", {"nodes": [first], "edges": []}
+    )
+    remaining = app_module.list_checker_todos("project-1")
+    assert [item["checker_key"] for item in remaining] == ["temperature_drop_checker"]
+    app_module.delete_checker_todo("project-1", remaining[0]["id"])
+    assert app_module.list_checker_todos("project-1") == []
+
+
 def test_ai_checker_metadata_is_structured_and_unique(app_module):
     node = checker_node()
     app_module.validate_ai_checker_nodes([node])

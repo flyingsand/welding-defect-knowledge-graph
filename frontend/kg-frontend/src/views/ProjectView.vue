@@ -5,6 +5,8 @@ import {
   getProject,
   updateProject,
   getSignalSourceFiles,
+  getCheckerTodos,
+  deleteCheckerTodo,
   uploadFile,
   confirmUpload,
   getGraph,
@@ -43,6 +45,22 @@ const relationshipTypeOptions = computed(() =>
   [...new Set(graphData.value.edges.map((edge) => String(edge.type || '')).filter(Boolean))].sort()
 )
 const uploads = ref<any[]>([])
+type CheckerTodo = {
+  id: string
+  upload_id?: string
+  node_id: string
+  checker_key: string
+  name: string
+  input_field: string
+  input_type: string
+  outputs: string[]
+  implementation_spec: string
+  adapter_code_path?: string
+  adapter_preview?: string
+  created_at: string
+}
+const checkerTodos = ref<CheckerTodo[]>([])
+const deletingCheckerTodoId = ref('')
 const stats = ref<any>({})
 const uploading = ref(false)
 const demoLoading = ref(false)
@@ -153,22 +171,44 @@ function clearLlmConfig() {
 async function loadAll() {
   loadingGraph.value = true
   try {
-    const [pRes, gRes, uRes, sRes] = await Promise.all([
+    const [pRes, gRes, uRes, sRes, tRes] = await Promise.all([
       getProject(projectId.value),
       getGraph(projectId.value),
       getUploads(projectId.value),
       getStats(projectId.value),
+      getCheckerTodos(projectId.value),
     ])
     project.value = pRes.data
     graphData.value = gRes.data
     uploads.value = uRes.data
     stats.value = sRes.data
+    checkerTodos.value = tRes.data.todos || []
     schemaDefEdit.value = project.value.schema_def || ''
     signalCodePath.value = project.value.signal_code_path || ''
   } catch (e) {
     ElMessage.error('加载项目数据失败')
   } finally {
     loadingGraph.value = false
+  }
+}
+
+async function removeCheckerTodo(todo: CheckerTodo) {
+  try {
+    await ElMessageBox.confirm(
+      `确定删除待实现 Checker“${todo.name}”吗？此操作只删除 TODO 记录。`,
+      '删除 Checker TODO',
+      { type: 'warning' }
+    )
+    deletingCheckerTodoId.value = todo.id
+    await deleteCheckerTodo(projectId.value, todo.id)
+    checkerTodos.value = checkerTodos.value.filter((item) => item.id !== todo.id)
+    ElMessage.success('Checker TODO 已删除')
+  } catch (e: any) {
+    if (e !== 'cancel' && e !== 'close') {
+      ElMessage.error('删除 Checker TODO 失败：' + (e.response?.data?.error || e.message))
+    }
+  } finally {
+    deletingCheckerTodoId.value = ''
   }
 }
 
@@ -878,6 +918,64 @@ onUnmounted(stopCheckerFlow)
             </div>
           </el-tab-pane>
 
+          <el-tab-pane :label="`Checker TODO (${checkerTodos.length})`" name="checker-todos">
+            <div class="panel-section checker-todo-panel">
+              <el-alert
+                type="info"
+                :closable="false"
+                show-icon
+                title="AI 建议但尚未确认实现的 Checker 会保存在这里"
+              />
+              <el-empty
+                v-if="checkerTodos.length === 0"
+                description="暂无待实现 Checker"
+                :image-size="56"
+              />
+              <div v-for="todo in checkerTodos" :key="todo.id" class="checker-todo-card">
+                <div class="checker-todo-heading">
+                  <div>
+                    <strong>{{ todo.name }}</strong>
+                    <div class="checker-todo-key">{{ todo.checker_key }}</div>
+                  </div>
+                  <el-button
+                    text
+                    type="danger"
+                    :loading="deletingCheckerTodoId === todo.id"
+                    @click="removeCheckerTodo(todo)"
+                  >
+                    删除
+                  </el-button>
+                </div>
+                <div class="checker-todo-row">
+                  <span>输入</span>
+                  <code>{{ todo.input_field }} ({{ todo.input_type }})</code>
+                </div>
+                <div class="checker-todo-row">
+                  <span>输出</span>
+                  <div>
+                    <el-tag v-for="output in todo.outputs" :key="output" size="small" type="warning">
+                      {{ output }}
+                    </el-tag>
+                  </div>
+                </div>
+                <div class="checker-todo-spec">{{ todo.implementation_spec }}</div>
+                <div class="checker-todo-path">
+                  目标脚本：{{ todo.adapter_code_path || '未配置' }}
+                </div>
+                <el-collapse v-if="todo.adapter_preview">
+                  <el-collapse-item title="查看 Adapter 代码">
+                    <el-input
+                      :model-value="todo.adapter_preview"
+                      type="textarea"
+                      :rows="10"
+                      readonly
+                    />
+                  </el-collapse-item>
+                </el-collapse>
+              </div>
+            </div>
+          </el-tab-pane>
+
           <!-- Settings Tab -->
           <el-tab-pane label="设置" name="settings">
             <div class="panel-section settings-actions">
@@ -1437,6 +1535,60 @@ onUnmounted(stopCheckerFlow)
   width: 100%;
   margin-right: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.checker-todo-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.checker-todo-card {
+  padding: 12px;
+  border: 1px solid #e5eaf1;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.checker-todo-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.checker-todo-key,
+.checker-todo-path {
+  margin-top: 4px;
+  color: #909399;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.checker-todo-row {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.checker-todo-row > span {
+  color: #909399;
+}
+
+.checker-todo-row :deep(.el-tag) {
+  margin: 0 4px 4px 0;
+}
+
+.checker-todo-spec {
+  margin-top: 10px;
+  padding: 8px;
+  border-radius: 6px;
+  background: #f5f7fa;
+  color: #606266;
+  font-size: 12px;
+  line-height: 1.55;
 }
 
 .right-panel {
