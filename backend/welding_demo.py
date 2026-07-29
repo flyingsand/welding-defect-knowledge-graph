@@ -11,10 +11,7 @@ DEMO_PROJECT_NAME = "焊接缺陷检测知识图谱 Demo"
 WELDING_SCHEMA_DEF = """实体类型：
 - WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
 - Sample：一次焊接样本，关联缺陷类别和多模态数据。
-- ImageData：焊点或缺陷图片，记录文件路径、视角、图像特征。
-- VoltageSignal：200ms 电压波形，记录异常波动、持续时间、采样窗口。
-- CurrentSignal：200ms 电流波形，记录峰值、跌落、波动等特征。
-- SoundSignal：200ms 声音波形，记录突变、能量、频谱异常等特征。
+- DataType：统一表示图片、电压、电流、声音等数据模态，通过 properties.modality 区分。
 - DetectionMethod：检测方法，如图像检测、时序信号分析、多模态融合。
 - ProcessFactor：工艺因素，如电流、电压、焊接速度、保护气体、材料状态。
 - Feature：缺陷表现或信号特征。
@@ -23,7 +20,8 @@ WELDING_SCHEMA_DEF = """实体类型：
 - BELONGS_TO：样本属于某类缺陷。
 - HAS_IMAGE：样本包含图片数据。
 - HAS_SIGNAL：样本包含电压、电流或声音波形。
-- HAS_FEATURE：缺陷或数据具有某种特征。
+- SIGNALS_TO：特征或异常信号向下游缺陷风险传播，优先于 HAS_FEATURE。
+- HAS_FEATURE：仅表示不参与运行时传播的静态特征归属。
 - MAY_CAUSE：工艺因素可能导致某类缺陷。
 - CAN_DETECT：检测方法可以检测某类缺陷或特征。
 - USES_MODALITY：检测方法使用某类数据模态。
@@ -120,9 +118,10 @@ WELDING_DEMO_GRAPH = {
         },
         {
             "id": "image_s001",
-            "label": "ImageData",
+            "label": "DataType",
             "name": "S001 焊点图片",
             "properties": {
+                "modality": "image",
                 "path": "data/sample/images/S001_porosity.jpg",
                 "view": "焊点表面",
                 "feature": "局部圆形暗斑和孔洞边界",
@@ -130,9 +129,10 @@ WELDING_DEMO_GRAPH = {
         },
         {
             "id": "image_s002",
-            "label": "ImageData",
+            "label": "DataType",
             "name": "S002 焊点图片",
             "properties": {
+                "modality": "image",
                 "path": "data/sample/images/S002_crack.jpg",
                 "view": "焊缝表面",
                 "feature": "细长线状不连续区域",
@@ -140,9 +140,10 @@ WELDING_DEMO_GRAPH = {
         },
         {
             "id": "voltage_s001",
-            "label": "VoltageSignal",
+            "label": "DataType",
             "name": "S001 电压波形",
             "properties": {
+                "modality": "voltage",
                 "path": "data/sample/signals/S001_voltage.csv",
                 "window_ms": 200,
                 "feature": "短时抬升后回落，伴随局部波动",
@@ -150,9 +151,10 @@ WELDING_DEMO_GRAPH = {
         },
         {
             "id": "current_s001",
-            "label": "CurrentSignal",
+            "label": "DataType",
             "name": "S001 电流波形",
             "properties": {
+                "modality": "current",
                 "path": "data/sample/signals/S001_current.csv",
                 "window_ms": 200,
                 "feature": "电流瞬时跌落和恢复",
@@ -160,9 +162,10 @@ WELDING_DEMO_GRAPH = {
         },
         {
             "id": "sound_s001",
-            "label": "SoundSignal",
+            "label": "DataType",
             "name": "S001 声音波形",
             "properties": {
+                "modality": "sound",
                 "path": "data/sample/signals/S001_sound.csv",
                 "window_ms": 200,
                 "feature": "高频能量突增",
@@ -274,11 +277,11 @@ WELDING_DEMO_GRAPH = {
         {"source": "sample_001", "target": "voltage_s001", "type": "HAS_SIGNAL", "properties": {"signal_type": "voltage"}},
         {"source": "sample_001", "target": "current_s001", "type": "HAS_SIGNAL", "properties": {"signal_type": "current"}},
         {"source": "sample_001", "target": "sound_s001", "type": "HAS_SIGNAL", "properties": {"signal_type": "sound"}},
-        {"source": "defect_porosity", "target": "feature_round_hole", "type": "HAS_FEATURE", "properties": {}},
-        {"source": "defect_crack", "target": "feature_line_crack", "type": "HAS_FEATURE", "properties": {}},
-        {"source": "voltage_s001", "target": "feature_voltage_fluctuation", "type": "HAS_FEATURE", "properties": {}},
-        {"source": "current_s001", "target": "feature_current_drop", "type": "HAS_FEATURE", "properties": {}},
-        {"source": "sound_s001", "target": "feature_sound_spike", "type": "HAS_FEATURE", "properties": {}},
+        {"source": "feature_round_hole", "target": "defect_porosity", "type": "SIGNALS_TO", "properties": {}},
+        {"source": "feature_line_crack", "target": "defect_crack", "type": "SIGNALS_TO", "properties": {}},
+        {"source": "voltage_s001", "target": "feature_voltage_fluctuation", "type": "SIGNALS_TO", "properties": {}},
+        {"source": "current_s001", "target": "feature_current_drop", "type": "SIGNALS_TO", "properties": {}},
+        {"source": "sound_s001", "target": "feature_sound_spike", "type": "SIGNALS_TO", "properties": {}},
         {"source": "factor_poor_gas", "target": "defect_porosity", "type": "MAY_CAUSE", "properties": {"confidence": "medium"}},
         {"source": "factor_dirty_surface", "target": "defect_porosity", "type": "MAY_CAUSE", "properties": {"confidence": "medium"}},
         {"source": "factor_high_current", "target": "defect_burn_through", "type": "MAY_CAUSE", "properties": {"confidence": "high"}},
@@ -378,15 +381,15 @@ WELDING_MERGE_DEMO_GRAPH = {
         },
         {
             "id": "image_porosity",
-            "label": "ImageData",
+            "label": "DataType",
             "name": "气孔图像",
-            "properties": {"path": "data/demo/porosity.jpg"},
+            "properties": {"modality": "image", "path": "data/demo/porosity.jpg"},
         },
         {
             "id": "sound_signal",
-            "label": "SoundSignal",
+            "label": "DataType",
             "name": "声音信号",
-            "properties": {"window_ms": 200},
+            "properties": {"modality": "sound", "window_ms": 200},
         },
     ],
     "edges": [

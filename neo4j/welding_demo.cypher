@@ -70,42 +70,47 @@ CREATE
     material: "低合金钢",
     joint_type: "角接接头"
   }),
-  (img001:ImageData {
+  (img001:DataType {
     project_id: "welding-defect-demo",
     node_id: "image_s001",
     name: "S001 焊点图片",
+    modality: "image",
     path: "data/sample/images/S001_porosity.jpg",
     view: "焊点表面",
     feature: "局部圆形暗斑和孔洞边界"
   }),
-  (img002:ImageData {
+  (img002:DataType {
     project_id: "welding-defect-demo",
     node_id: "image_s002",
     name: "S002 焊点图片",
+    modality: "image",
     path: "data/sample/images/S002_crack.jpg",
     view: "焊缝表面",
     feature: "细长线状不连续区域"
   }),
-  (voltage001:VoltageSignal {
+  (voltage001:DataType {
     project_id: "welding-defect-demo",
     node_id: "voltage_s001",
     name: "S001 电压波形",
+    modality: "voltage",
     path: "data/sample/signals/S001_voltage.csv",
     window_ms: 200,
     feature: "短时抬升后回落，伴随局部波动"
   }),
-  (current001:CurrentSignal {
+  (current001:DataType {
     project_id: "welding-defect-demo",
     node_id: "current_s001",
     name: "S001 电流波形",
+    modality: "current",
     path: "data/sample/signals/S001_current.csv",
     window_ms: 200,
     feature: "电流瞬时跌落和恢复"
   }),
-  (sound001:SoundSignal {
+  (sound001:DataType {
     project_id: "welding-defect-demo",
     node_id: "sound_s001",
     name: "S001 声音波形",
+    modality: "sound",
     path: "data/sample/signals/S001_sound.csv",
     window_ms: 200,
     feature: "高频能量突增"
@@ -207,11 +212,11 @@ CREATE
   (s001)-[:HAS_SIGNAL {project_id: "welding-defect-demo", signal_type: "voltage"}]->(voltage001),
   (s001)-[:HAS_SIGNAL {project_id: "welding-defect-demo", signal_type: "current"}]->(current001),
   (s001)-[:HAS_SIGNAL {project_id: "welding-defect-demo", signal_type: "sound"}]->(sound001),
-  (porosity)-[:HAS_FEATURE {project_id: "welding-defect-demo"}]->(roundHole),
-  (crack)-[:HAS_FEATURE {project_id: "welding-defect-demo"}]->(lineCrack),
-  (voltage001)-[:HAS_FEATURE {project_id: "welding-defect-demo"}]->(voltageFluctuation),
-  (current001)-[:HAS_FEATURE {project_id: "welding-defect-demo"}]->(currentDrop),
-  (sound001)-[:HAS_FEATURE {project_id: "welding-defect-demo"}]->(soundSpike),
+  (roundHole)-[:SIGNALS_TO {project_id: "welding-defect-demo"}]->(porosity),
+  (lineCrack)-[:SIGNALS_TO {project_id: "welding-defect-demo"}]->(crack),
+  (voltage001)-[:SIGNALS_TO {project_id: "welding-defect-demo"}]->(voltageFluctuation),
+  (current001)-[:SIGNALS_TO {project_id: "welding-defect-demo"}]->(currentDrop),
+  (sound001)-[:SIGNALS_TO {project_id: "welding-defect-demo"}]->(soundSpike),
   (poorGas)-[:MAY_CAUSE {project_id: "welding-defect-demo", confidence: "medium"}]->(porosity),
   (dirtySurface)-[:MAY_CAUSE {project_id: "welding-defect-demo", confidence: "medium"}]->(porosity),
   (highCurrent)-[:MAY_CAUSE {project_id: "welding-defect-demo", confidence: "high"}]->(burn),

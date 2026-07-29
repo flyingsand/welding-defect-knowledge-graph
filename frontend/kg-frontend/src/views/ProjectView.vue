@@ -82,6 +82,7 @@ const reviewUploadId = ref('')
 const reviewFilename = ref('')
 const reviewGraph = ref<{ nodes: any[]; edges: any[] }>({ nodes: [], edges: [] })
 const reviewSignalDiagnostics = ref<{ node_id: string; message: string; unknown_keys?: string[] }[]>([])
+const reviewSignalSuggestions = ref<{ node_id: string; node_name: string; signal_key: string; checker_key: string; status: string }[]>([])
 const showCheckerDrawer = ref(false)
 const checkerRunning = ref(false)
 const checkerRunId = ref(crypto.randomUUID())
@@ -183,6 +184,7 @@ async function handleUpload(options: any) {
         edges: [...res.data.graph_data.edges],
       }
       reviewSignalDiagnostics.value = res.data.graph_data.signal_diagnostics || []
+      reviewSignalSuggestions.value = res.data.graph_data.signal_suggestions || []
       showReviewDialog.value = true
     }
     await loadAll()
@@ -696,7 +698,7 @@ onUnmounted(stopCheckerFlow)
                 v-model="uploadSchemaDef"
                 type="textarea"
                 :rows="3"
-                placeholder="图谱定义说明（可选）：建议使用 WeldingDefect、Sample、ImageData、VoltageSignal、CurrentSignal、SoundSignal、DetectionMethod、ProcessFactor"
+                placeholder="图谱定义说明（可选）：建议使用 WeldingDefect、Sample、DataType、DetectionMethod、ProcessFactor、Feature"
                 style="margin-top: 12px"
               />
 
@@ -1033,6 +1035,19 @@ onUnmounted(stopCheckerFlow)
         class="signal-diagnostic-alert"
         :title="`节点 ${reviewNodeName(diagnostic.node_id)}：${diagnostic.message}`"
       />
+      <div v-if="reviewSignalSuggestions.length" class="review-section">
+        <div class="review-heading">建议补充的信号与 Checker（{{ reviewSignalSuggestions.length }}）</div>
+        <div class="review-list">
+          <div v-for="item in reviewSignalSuggestions" :key="`${item.node_id}-${item.signal_key}`" class="review-item">
+            <div class="review-item-main review-edge">
+              <span>{{ reviewNodeName(item.node_id) }}</span>
+              <el-tag size="small" type="warning">{{ item.signal_key }}</el-tag>
+              <span>建议 Checker：{{ item.checker_key }}</span>
+              <el-tag size="small" type="info">以后可手工补充</el-tag>
+            </div>
+          </div>
+        </div>
+      </div>
 
       <div class="review-section">
         <div class="review-heading">节点（{{ reviewGraph.nodes.length }}）</div>
@@ -1154,7 +1169,7 @@ onUnmounted(stopCheckerFlow)
         v-model="schemaDefEdit"
         type="textarea"
         :rows="8"
-        placeholder="定义需要提取的实体类型和关系类型，例如：&#10;实体类型：WeldingDefect、Sample、ImageData、VoltageSignal、CurrentSignal、SoundSignal&#10;关系类型：BELONGS_TO、HAS_IMAGE、HAS_SIGNAL、MAY_CAUSE、CAN_DETECT"
+        placeholder="定义需要提取的实体类型和关系类型，例如：&#10;实体类型：WeldingDefect、Sample、DataType、DetectionMethod、ProcessFactor、Feature&#10;关系类型：BELONGS_TO、HAS_IMAGE、HAS_SIGNAL、MAY_CAUSE、CAN_DETECT"
       />
       <template #footer>
         <el-button @click="showSchemaDialog = false">取消</el-button>

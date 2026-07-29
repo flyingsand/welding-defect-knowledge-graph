@@ -2,6 +2,7 @@ name: welding-knowledge-graph
 
 services:
   neo4j:
+    container_name: welding-knowledge-graph-neo4j
     image: neo4j:5.15.0
     environment:
       NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-change-me-before-sharing}

@@ -9,16 +9,44 @@ FRONTEND_PORT="${FRONTEND_PORT:-3000}"
 PYPI_INDEX_URL="${PYPI_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}"
 PNPM_REGISTRY="${PNPM_REGISTRY:-https://registry.npmmirror.com}"
 PYTHON_BIN="${PYTHON_BIN:-python3}"
-EXISTING_NEO4J_CONTAINER="${EXISTING_NEO4J_CONTAINER:-kg-neo4j}"
 PNPM_CMD=()
 BACKEND_PID=""
 FRONTEND_PID=""
 NEO4J_PASSWORD_EFFECTIVE="${NEO4J_PASSWORD:-change-me-before-sharing}"
+PYTHON_DEPS_STAMP="$BACKEND_DIR/.venv/.requirements.sha256"
+FRONTEND_DEPS_STAMP="$FRONTEND_DIR/node_modules/.pnpm-lock.sha256"
+
+terminate_process_tree() {
+  local pid="$1"
+  local child
+  [[ -n "$pid" ]] || return 0
+  kill -0 "$pid" 2>/dev/null || return 0
+  while IFS= read -r child; do
+    [[ -n "$child" ]] && terminate_process_tree "$child"
+  done < <(pgrep -P "$pid" 2>/dev/null || true)
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+wait_for_process_exit() {
+  local pid="$1"
+  local attempt
+  for attempt in {1..30}; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.1
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+}
 
 cleanup() {
   trap - INT TERM EXIT
-  [[ -n "$FRONTEND_PID" ]] && kill "$FRONTEND_PID" 2>/dev/null || true
-  [[ -n "$BACKEND_PID" ]] && kill "$BACKEND_PID" 2>/dev/null || true
+  if [[ -n "$FRONTEND_PID" ]]; then
+    terminate_process_tree "$FRONTEND_PID"
+    wait_for_process_exit "$FRONTEND_PID"
+  fi
+  if [[ -n "$BACKEND_PID" ]]; then
+    terminate_process_tree "$BACKEND_PID"
+    wait_for_process_exit "$BACKEND_PID"
+  fi
 }
 trap cleanup INT TERM EXIT
 
@@ -33,14 +61,46 @@ port_is_free() {
   ! lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1
 }
 
+stop_stale_project_listener() {
+  local port="$1"
+  local role="$2"
+  local pid cwd command
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    cwd="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -n 1)"
+    command="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+    if [[ "$role" == "backend" && "$cwd" == */焊接缺陷检测知识图谱/backend \
+          && "$command" == *"from app import app"* ]] \
+       || [[ "$role" == "frontend" && "$cwd" == */焊接缺陷检测知识图谱/frontend/kg-frontend \
+          && ("$command" == *vite* || "$command" == *pnpm*) ]]; then
+      echo "Stopping stale project $role process $pid on port $port..."
+      terminate_process_tree "$pid"
+      wait_for_process_exit "$pid"
+    fi
+  done < <(lsof -nP -t -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | sort -u)
+}
+
 require_command "$PYTHON_BIN"
 require_command docker
 require_command lsof
+require_command pgrep
+require_command ps
 
 if ! docker info >/dev/null 2>&1; then
   echo "Docker is not running. Start Docker and rerun this script." >&2
   exit 1
 fi
+
+# The script runs the backend and frontend on the host. Stop this project's
+# Compose app services first so they do not compete for ports 5001 and 3000.
+if docker compose -f "$ROOT_DIR/docker-compose.yml" ps --status running --services 2>/dev/null \
+    | grep -Eq '^(backend|frontend)$'; then
+  echo "Stopping Docker backend/frontend before starting local development servers..."
+  docker compose -f "$ROOT_DIR/docker-compose.yml" stop backend frontend
+fi
+
+stop_stale_project_listener "$BACKEND_PORT" backend
+stop_stale_project_listener "$FRONTEND_PORT" frontend
 
 for port in "$BACKEND_PORT" "$FRONTEND_PORT"; do
   if ! port_is_free "$port"; then
@@ -54,11 +114,17 @@ if [[ ! -x "$BACKEND_DIR/.venv/bin/python" ]]; then
   "$PYTHON_BIN" -m venv "$BACKEND_DIR/.venv"
 fi
 
-echo "Installing backend dependencies..."
-"$BACKEND_DIR/.venv/bin/python" -m pip install \
-  --disable-pip-version-check \
-  --index-url "$PYPI_INDEX_URL" \
-  -r "$BACKEND_DIR/requirements.txt"
+PYTHON_DEPS_HASH="$(shasum -a 256 "$BACKEND_DIR/requirements.txt" | awk '{print $1}')"
+if [[ ! -f "$PYTHON_DEPS_STAMP" ]] || [[ "$(cat "$PYTHON_DEPS_STAMP")" != "$PYTHON_DEPS_HASH" ]]; then
+  echo "Backend dependencies changed; installing..."
+  "$BACKEND_DIR/.venv/bin/python" -m pip install \
+    --disable-pip-version-check \
+    --index-url "$PYPI_INDEX_URL" \
+    -r "$BACKEND_DIR/requirements.txt"
+  printf '%s\n' "$PYTHON_DEPS_HASH" > "$PYTHON_DEPS_STAMP"
+else
+  echo "Backend dependencies are unchanged; reusing $BACKEND_DIR/.venv"
+fi
 
 if command -v pnpm >/dev/null 2>&1; then
   PNPM_CMD=(pnpm)
@@ -69,29 +135,28 @@ else
   exit 1
 fi
 
-echo "Installing frontend dependencies..."
-(cd "$FRONTEND_DIR" && "${PNPM_CMD[@]}" install --frozen-lockfile --registry "$PNPM_REGISTRY")
-
-if docker container inspect "$EXISTING_NEO4J_CONTAINER" >/dev/null 2>&1; then
-  echo "Reusing existing Neo4j container: $EXISTING_NEO4J_CONTAINER"
-  docker compose -f "$ROOT_DIR/docker-compose.yml" stop neo4j >/dev/null 2>&1 || true
-  docker start "$EXISTING_NEO4J_CONTAINER" >/dev/null
-  EXISTING_NEO4J_AUTH="$(docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' \
-    "$EXISTING_NEO4J_CONTAINER" | awk -F= '$1 == "NEO4J_AUTH" {sub(/^[^=]*=/, ""); print; exit}')"
-  NEO4J_PASSWORD_EFFECTIVE="${NEO4J_PASSWORD:-${EXISTING_NEO4J_AUTH#neo4j/}}"
+FRONTEND_DEPS_HASH="$(shasum -a 256 "$FRONTEND_DIR/pnpm-lock.yaml" "$FRONTEND_DIR/package.json" | shasum -a 256 | awk '{print $1}')"
+if [[ ! -d "$FRONTEND_DIR/node_modules" ]] || [[ ! -f "$FRONTEND_DEPS_STAMP" ]] || [[ "$(cat "$FRONTEND_DEPS_STAMP")" != "$FRONTEND_DEPS_HASH" ]]; then
+  echo "Frontend dependencies changed; installing..."
+  (cd "$FRONTEND_DIR" && "${PNPM_CMD[@]}" install --frozen-lockfile --registry "$PNPM_REGISTRY")
+  printf '%s\n' "$FRONTEND_DEPS_HASH" > "$FRONTEND_DEPS_STAMP"
 else
-  echo "Starting project Neo4j..."
-  docker compose -f "$ROOT_DIR/docker-compose.yml" up -d neo4j
+  echo "Frontend dependencies are unchanged; reusing $FRONTEND_DIR/node_modules"
 fi
+
+echo "Starting the project Neo4j container..."
+docker compose -f "$ROOT_DIR/docker-compose.yml" up -d --wait neo4j
 
 echo "Starting backend at http://127.0.0.1:$BACKEND_PORT"
 (
   cd "$BACKEND_DIR"
-  PORT="$BACKEND_PORT" \
-  NEO4J_URI="${NEO4J_URI:-bolt://localhost:7687}" \
-  NEO4J_USER="${NEO4J_USER:-neo4j}" \
-  NEO4J_PASS="${NEO4J_PASS:-$NEO4J_PASSWORD_EFFECTIVE}" \
-  "$BACKEND_DIR/.venv/bin/python" -c \
+  export PORT="$BACKEND_PORT"
+  export DB_PATH="${DB_PATH:-$BACKEND_DIR/knowledge.db}"
+  export UPLOAD_DIR="${UPLOAD_DIR:-$BACKEND_DIR/uploads}"
+  export NEO4J_URI="${NEO4J_URI:-bolt://localhost:7687}"
+  export NEO4J_USER="${NEO4J_USER:-neo4j}"
+  export NEO4J_PASS="${NEO4J_PASS:-$NEO4J_PASSWORD_EFFECTIVE}"
+  exec "$BACKEND_DIR/.venv/bin/python" -c \
     "import os; from app import app; app.run(host='127.0.0.1', port=int(os.environ['PORT']), debug=False, use_reloader=False)"
 ) &
 BACKEND_PID="$!"
@@ -99,7 +164,8 @@ BACKEND_PID="$!"
 echo "Starting frontend at http://127.0.0.1:$FRONTEND_PORT"
 (
   cd "$FRONTEND_DIR"
-  VITE_API_TARGET="http://127.0.0.1:$BACKEND_PORT" \
+  export VITE_API_TARGET="http://127.0.0.1:$BACKEND_PORT"
+  exec \
     "${PNPM_CMD[@]}" run dev --host 127.0.0.1 --port "$FRONTEND_PORT"
 ) &
 FRONTEND_PID="$!"

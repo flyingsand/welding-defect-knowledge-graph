@@ -37,10 +37,7 @@
 
 - `WeldingDefect`：焊接缺陷类别。
 - `Sample`：一次焊接样本。
-- `ImageData`：焊点图片或缺陷图片。
-- `VoltageSignal`：200ms 电压波形。
-- `CurrentSignal`：200ms 电流波形。
-- `SoundSignal`：200ms 声音波形。
+- `DataType`：统一表示图片、电压、电流、声音等数据模态，通过 `properties.modality` 区分。
 - `DetectionMethod`：缺陷检测方法。
 - `ProcessFactor`：焊接工艺因素。
 - `Feature`：图像或波形中的特征表现。

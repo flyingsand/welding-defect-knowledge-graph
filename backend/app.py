@@ -392,6 +392,9 @@ def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters
     result = {"nodes": nodes, "edges": valid_edges if drop_invalid_edges else edges}
     if signal_diagnostics:
         result["signal_diagnostics"] = signal_diagnostics
+        suggestions = [item["suggestion"] for item in signal_diagnostics if item.get("suggestion")]
+        if suggestions:
+            result["signal_suggestions"] = suggestions
     return result
 
 
@@ -401,6 +404,24 @@ SIGNAL_SEMANTIC_TERMS = {
     "current.drop": ("电流跌落", "电流下降", "电流骤降", "供电波动"),
     "sound.energy_spike": ("声音能量", "声能", "声学异常", "声音突增", "飞溅"),
     "image.porosity": ("图像气孔", "视觉气孔", "气孔图像", "孔洞外观"),
+}
+
+SUGGESTED_SIGNAL_TERMS = {
+    "weld.deviation": ("焊偏",),
+    "weld.undercut": ("咬边",),
+    "weld.lack_of_penetration": ("未焊透",),
+    "weld.lack_of_fusion": ("未熔合",),
+    "weld.slag_inclusion": ("夹渣",),
+    "wire.sticking": ("卡丝",),
+    "weld.overlap": ("焊瘤",),
+    "weld.poor_formation": ("成形不好",),
+    "weld.hot_crack": ("热裂纹",),
+    "current.mean": ("平均电流",),
+    "voltage.mean": ("平均电压",),
+    "current.std": ("电流标准差",),
+    "voltage.std": ("电压标准差",),
+    "sound.rms": ("声音均方根",),
+    "image.gray_difference": ("左右灰度差值", "灰度差值"),
 }
 
 
@@ -414,6 +435,18 @@ def infer_accepted_signals(node):
     )).lower()
     matches = [key for key, terms in SIGNAL_SEMANTIC_TERMS.items() if any(term.lower() in text for term in terms)]
     return matches
+
+
+def infer_suggested_signals(node):
+    """Propose stable future keys without pretending a Checker exists today."""
+    if node.get("label") not in {"Feature", "Anomaly", "WeldingDefect", "Entity"}:
+        return []
+    properties = node.get("properties") or {}
+    text = " ".join(str(value) for value in (
+        node.get("name", ""), properties.get("description", ""), properties.get("business_meaning", "")
+    )).lower()
+    return [key for key, terms in SUGGESTED_SIGNAL_TERMS.items()
+            if any(term.lower() in text for term in terms)]
 
 
 def validate_ai_signal_selections(nodes, infer_missing=True):
@@ -431,10 +464,16 @@ def validate_ai_signal_selections(nodes, infer_missing=True):
             if inferred:
                 properties["accepted_signals"] = inferred
                 properties["accepted_signals_reason"] = "根据节点名称/描述中的明确业务语义与信号目录精确匹配"
-            else:
-                diagnostics.append({"node_id": node_id, "code": "uncertain_signal_selection",
-                                    "message": "语义不足，accepted_signals 保持未配置"})
-            continue
+            elif node.get("label") in {"Feature", "Anomaly", "WeldingDefect", "Entity"}:
+                suggested = infer_suggested_signals(node)
+                if suggested:
+                    properties["accepted_signals"] = suggested
+                    properties["accepted_signals_reason"] = "根据节点语义生成待补全 Checker 的建议信号 key"
+                else:
+                    diagnostics.append({"node_id": node_id, "code": "uncertain_signal_selection",
+                                        "message": "语义不足，accepted_signals 保持未配置"})
+            if "accepted_signals" not in properties:
+                continue
         accepted = properties.get("accepted_signals")
         if not isinstance(accepted, list) or any(not isinstance(key, str) for key in accepted):
             properties.pop("accepted_signals", None)
@@ -446,15 +485,26 @@ def validate_ai_signal_selections(nodes, infer_missing=True):
         unknown = [key for key in accepted if key not in known]
         valid = [key for key in accepted if key in known]
         if unknown:
-            if valid:
-                properties["accepted_signals"] = valid
-            else:
-                properties.pop("accepted_signals", None)
-            properties["accepted_signals_uncertainty"] = f"已拒绝未知信号键：{', '.join(unknown)}；请人工审核"
-            diagnostics.append({"node_id": node_id, "code": "unknown_signal_keys", "unknown_keys": unknown,
-                                "message": f"已拒绝未知信号键：{', '.join(unknown)}"})
+            properties["accepted_signals"] = valid + unknown
+            properties["accepted_signals_pending_checker"] = unknown
+            properties["accepted_signals_uncertainty"] = (
+                f"以下信号尚无 Checker 发射，已保留为待补全建议：{', '.join(unknown)}"
+            )
+            for key in unknown:
+                diagnostics.append({
+                    "node_id": node_id, "code": "missing_checker_signal", "unknown_keys": [key],
+                    "message": f"建议补充可发射 {key} 的 Checker；当前关系可安全保留但不会被该信号激活",
+                    "suggestion": {
+                        "node_id": node_id,
+                        "node_name": node.get("name", node_id),
+                        "signal_key": key,
+                        "checker_key": f"{key.replace('.', '_')}_checker",
+                        "status": "pending_checker",
+                    },
+                })
         else:
             properties["accepted_signals"] = valid
+            properties.pop("accepted_signals_pending_checker", None)
         node["properties"] = properties
     return diagnostics
 
@@ -484,6 +534,11 @@ def remap_graph_node_ids(graph, external_node_ids=None):
         result["signal_diagnostics"] = [
             {**item, "node_id": id_map.get(item.get("node_id"), item.get("node_id"))}
             for item in diagnostics
+        ]
+        result["signal_suggestions"] = [
+            {**item["suggestion"],
+             "node_id": id_map.get(item["suggestion"].get("node_id"), item["suggestion"].get("node_id"))}
+            for item in diagnostics if item.get("suggestion")
         ]
     return result
 
@@ -1016,24 +1071,34 @@ def build_signal_prompt_catalog():
             f"（{item['checker_description']}）；业务含义={item['business_meaning']}；"
             f"典型触发={item['typical_trigger']}；严重度={item['severity_meaning']}；传播机制={item['propagation']}"
         )
-    return """受信任信号目录（只能使用以下稳定 key）：
+    return """当前已实现 Checker 的受信任信号目录：
 {catalog}
 
-精确过滤协议：
+精确过滤与待补全协议：
 - 节点未配置 properties.accepted_signals：接收全部信号。
 - accepted_signals=[]：拒绝全部信号。
 - 非空数组：仅接收与数组中稳定 key 精确相等的信号。
 - 不匹配信号不激活节点，也不再沿该节点继续传播。
-- 禁止通配符、正则、表达式或任意代码；禁止捏造目录外 key。
+- 禁止通配符、正则、表达式或任意代码。
+- 目录外但业务上必要的稳定 key 可以先写入 accepted_signals；系统会将其列为待补全 Checker 建议。没有 Checker 发射该 key 时不会激活节点，也不会造成运行错误。
 """.format(catalog="\n".join(rows))
 
 
 def build_project_checker_context(graph):
-    """Expose real protected checker identities and routing edges to the LLM."""
+    """Expose real checker and DataType identities as reusable LLM endpoints."""
     checker_nodes = []
     checker_ids = set()
+    data_type_nodes = []
+    data_type_ids = set()
     outputs_by_checker = {item["key"]: item["outputs"] for item in checker_catalog()}
     for node in graph.get("nodes", []):
+        if node.get("label") == "DataType":
+            data_type_ids.add(node["id"])
+            data_type_nodes.append({
+                "id": node["id"], "label": "DataType",
+                "name": node.get("name", node["id"]),
+                "properties": node.get("properties") or {},
+            })
         if not is_checker_node(node):
             continue
         properties = node.get("properties") or {}
@@ -1046,24 +1111,39 @@ def build_project_checker_context(graph):
             "thresholds": {key: value for key, value in properties.items() if key.endswith("_threshold")},
         })
     routing_edges = [
-        {"source": edge["source"], "target": edge["target"], "type": "SIGNALS_TO"}
+        {"source": edge["source"], "target": edge["target"], "type": edge["type"]}
         for edge in graph.get("edges", [])
-        if edge.get("type") == "SIGNALS_TO" and (edge.get("source") in checker_ids or edge.get("target") in checker_ids)
+        if edge.get("type") in {"FEEDS_CHECKER", "SIGNALS_TO"}
+        and (edge.get("source") in checker_ids | data_type_ids
+             or edge.get("target") in checker_ids | data_type_ids)
     ]
-    return {"checker_nodes": checker_nodes, "signals_to_edges": routing_edges,
-            "external_node_ids": sorted(checker_ids)}
+    return {"checker_nodes": checker_nodes, "data_type_nodes": data_type_nodes,
+            "signals_to_edges": [edge for edge in routing_edges if edge["type"] == "SIGNALS_TO"],
+            "routing_edges": routing_edges,
+            "external_node_ids": sorted(checker_ids | data_type_ids)}
 
 
 def build_checker_context_prompt(checker_context):
-    if not checker_context or not checker_context.get("checker_nodes"):
-        return "当前项目没有可引用的已注册检查器节点。"
-    return f"""当前项目已存在的受保护检查器上下文：
-{json.dumps({"checker_nodes": checker_context["checker_nodes"], "signals_to_edges": checker_context.get("signals_to_edges", [])}, ensure_ascii=False)}
+    checker_context = checker_context or {}
+    context = {
+        "checker_nodes": checker_context.get("checker_nodes", []),
+        "data_type_nodes": checker_context.get("data_type_nodes", []),
+        "routing_edges": checker_context.get("routing_edges", checker_context.get("signals_to_edges", [])),
+    }
+    if not context["checker_nodes"] and not context["data_type_nodes"]:
+        return "当前项目没有可直接引用的已注册检查器或 DataType 节点。"
+    return f"""当前项目已存在、可直接引用的节点上下文：
+{json.dumps(context, ensure_ascii=False)}
 
 强制要求：
 - 上述检查器已存在，不得在 nodes 中重新生成、复制或改名，不得修改其受保护属性。
+- 上述 DataType 是当前项目的数据类型词表。创建新实体和新关系时，若语义对应其中某项，必须直接使用其真实 id 作为 edge.source 或 edge.target，不得在 nodes 中重复生成同名或同义 DataType。
+- edges 可以直接引用上述 DataType 的真实 id，它们无需出现在本次输出的 nodes 数组中。
+- 只有输入文本明确包含词表之外的新数据模态时，才允许创建新的 DataType 节点，并应在 properties.modality 中写明稳定的英文模态名。
 - 新节点语义与某检查器 outputs 匹配时，使用其真实 id 作为 edge.source，新节点 id 作为 target，关系 type 必须是 SIGNALS_TO。
-- 只有实际信号传播用 SIGNALS_TO；CAN_DETECT/HAS_FEATURE 等知识语义关系可并存，不得用它们替代已明确的信号链路。
+- 数据进入检查器必须使用 DataType -[FEEDS_CHECKER]-> Checker；检查器输出及后续 Feature、Anomaly、WeldingDefect 之间的运行时传播必须使用 SIGNALS_TO。
+- 只要关系表达检测结果、异常、特征或风险的传递，就必须使用 SIGNALS_TO，禁止用 HAS_FEATURE 或 CAN_DETECT 替代信号链路。
+- HAS_FEATURE 仅限完全不参与运行时传播的静态归属知识；能表达为信号链时不要生成 HAS_FEATURE。
 - edges 可引用上述检查器真实 id，它们无需出现在本次输出的 nodes 数组中。
 """
 
@@ -1088,32 +1168,30 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 实体类型优先使用：
 - WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
 - Sample：一次焊接样本或实验样本。
-- ImageData：焊点图片、缺陷图片或视觉检测数据。
-- VoltageSignal：200ms 电压波形或电压特征。
-- CurrentSignal：200ms 电流波形或电流特征。
-- SoundSignal：200ms 声音波形或声学特征。
+- DataType：统一表示图片、电压、电流、声音及其他数据模态；禁止使用 ImageData、VoltageSignal、CurrentSignal、SoundSignal 等专用类别。
 - DetectionMethod：图像检测、时序信号分析、多模态融合、深度学习分类等方法。
 - ProcessFactor：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素。
 - Feature：缺陷图像表现、波形异常、频谱特征或统计特征。
 
 关系类型优先使用：
+- FEEDS_CHECKER：DataType 向检查器提供输入数据，不负责传播检查结果。
+- SIGNALS_TO：检查器输出或已激活节点向下游 Feature、Anomaly、WeldingDefect 传播信号；运行时关系默认优先使用。
 - BELONGS_TO：样本属于某类缺陷。
 - HAS_IMAGE：样本包含图片数据。
 - HAS_SIGNAL：样本包含波形数据。
-- HAS_FEATURE：缺陷或数据具有某种特征。
+- HAS_FEATURE：仅用于不参与运行时传播的静态特征归属；能使用 SIGNALS_TO 时不要使用它。
 - MAY_CAUSE：工艺因素可能导致缺陷。
 - CAN_DETECT：检测方法可以检测缺陷或特征。
 - USES_MODALITY：检测方法使用图片、电压、电流或声音等模态。
-- SIGNALS_TO：信号从受信任检查器或已激活节点向下游业务节点传播；构建运行时信号链路时应优先正确使用。
 
 输出 JSON 格式：
 {{
   "nodes": [
     {{"id": "defect_porosity", "label": "WeldingDefect", "name": "气孔", "properties": {{"description": "熔池气体未及时逸出形成的孔洞"}}}},
-    {{"id": "method_audio_anomaly_detection", "label": "DetectionMethod", "name": "音频异常检测", "properties": {{}}}}
+    {{"id": "feature_audio_anomaly", "label": "Feature", "name": "音频异常", "properties": {{"accepted_signals": ["sound.energy_spike"]}}}}
   ],
   "edges": [
-    {{"source": "method_audio_anomaly_detection", "target": "defect_porosity", "type": "CAN_DETECT", "properties": {{}}}}
+    {{"source": "feature_audio_anomaly", "target": "defect_porosity", "type": "SIGNALS_TO", "properties": {{}}}}
   ]
 }}
 
@@ -1129,10 +1207,11 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 9. 不要只抽取“焊接缺陷”“检测方法”这类高层概念；优先抽取文本中的具体缺陷名称、具体检测方法、具体传感器/模态、具体特征指标和异常表现。
 10. Feature 是重要实体类型，图像表现、波形异常、频谱特征、统计指标、异常分数、AUC、阈值规则等都应优先作为 Feature 节点。
 11. 不要编造输入文本之外的具体实验数值。
-12. 关系的 source 和 target 必须引用 nodes 中已经声明的节点 id。
+12. 关系的 source 和 target 必须引用本次 nodes 中声明的节点 id，或上方既有检查器/DataType 的真实 id。
 13. 对新生成的下游节点，按名称、类型、description 和业务含义从目录自动选择应读取的信号，将 key 数组写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。
-14. 语义不确定时不配置 accepted_signals，并写 accepted_signals_uncertainty 请求人工审核；不得捏造信号 key。
-15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。"""
+14. 当前目录没有所需信号时，仍应根据明确业务语义提出小写英文稳定 key（建议采用 modality.event 或 domain.metric 格式）并写入 accepted_signals；系统会生成“建议新增 Checker/信号”清单。语义确实不确定时才保持未配置。
+15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。
+16. 缺少实际 Checker 不妨碍先创建下游 SIGNALS_TO 关系；应保留文本支持的 Feature/Anomaly 到 WeldingDefect 信号链，未来 Checker 可再人工连接到该链路入口。不要为了凑端点伪造不存在的 Checker 节点。"""
 
     repair_section = ""
     if repair_instruction:
@@ -1159,7 +1238,7 @@ def build_json_repair_prompts(content, error_message):
     system_prompt = f"""你是 JSON 修复器。请只修复输入中的 JSON，使其成为合法的知识图谱 JSON 对象，不要新增输入中没有的知识。
 
 {build_signal_prompt_catalog()}
-修复时 accepted_signals 只能保留目录中的稳定 key 字符串数组；不确定时删除该属性并添加 accepted_signals_uncertainty。
+修复时 accepted_signals 必须保留为稳定 key 字符串数组。目录外但业务语义明确的 key 可以保留，系统会将其列入待补全 Checker 建议；语义确实不确定时才删除该属性。
 
 返回格式必须为：
 {

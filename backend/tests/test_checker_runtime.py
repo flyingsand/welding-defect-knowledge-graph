@@ -44,10 +44,27 @@ def test_unknown_ai_signal_is_diagnosed_without_dropping_batch(app_module):
         '], "edges": []}'
     )
     nodes = {node["id"]: node for node in graph["nodes"]}
-    assert "accepted_signals" not in nodes["bad"]["properties"]
+    assert nodes["bad"]["properties"]["accepted_signals"] == ["voltage.magic"]
+    assert nodes["bad"]["properties"]["accepted_signals_pending_checker"] == ["voltage.magic"]
     assert "voltage.magic" in nodes["bad"]["properties"]["accepted_signals_uncertainty"]
     assert nodes["good"]["properties"]["accepted_signals"] == ["current.drop"]
-    assert graph["signal_diagnostics"][0]["code"] == "unknown_signal_keys"
+    assert graph["signal_diagnostics"][0]["code"] == "missing_checker_signal"
+    assert graph["signal_suggestions"][0]["checker_key"] == "voltage_magic_checker"
+
+
+def test_missing_checker_signals_are_suggested_from_domain_semantics(app_module):
+    graph = app_module.load_graph_json(
+        '{"nodes": ['
+        '{"id":"undercut","label":"WeldingDefect","name":"咬边","properties":{}},'
+        '{"id":"current_std","label":"Feature","name":"电流标准差","properties":{}},'
+        '{"id":"speed","label":"ProcessFactor","name":"焊接速度","properties":{}}'
+        '], "edges": [{"source":"current_std","target":"undercut","type":"SIGNALS_TO","properties":{}}]}'
+    )
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert nodes["undercut"]["properties"]["accepted_signals"] == ["weld.undercut"]
+    assert nodes["current_std"]["properties"]["accepted_signals"] == ["current.std"]
+    assert "accepted_signals" not in nodes["speed"]["properties"]
+    assert {item["signal_key"] for item in graph["signal_suggestions"]} == {"weld.undercut", "current.std"}
 
 
 def test_existing_unfiltered_node_remains_backward_compatible(app_module):
@@ -90,6 +107,33 @@ def test_project_checker_context_is_in_extraction_prompt_and_reuses_real_id(app_
     )
     assert [node["id"] for node in duplicate["nodes"]] == ["low"]
     assert duplicate["signal_diagnostics"][0]["code"] == "protected_checker_redeclared"
+
+
+def test_existing_data_types_are_passed_to_ai_and_reused_as_edge_endpoints(app_module):
+    graph = {
+        "nodes": [
+            {"id": "data_current_real", "label": "DataType", "name": "电流数据",
+             "properties": {"modality": "current"}},
+            {"id": "feature_drop", "label": "Feature", "name": "电流跌落", "properties": {}},
+        ],
+        "edges": [],
+    }
+    context = app_module.build_project_checker_context(graph)
+    prompt, _ = app_module.build_extraction_prompts("电流数据具有跌落特征", checker_context=context)
+    assert '"id": "data_current_real"' in prompt
+    assert '"modality": "current"' in prompt
+    assert "必须直接使用其真实 id" in prompt
+    assert "禁止使用 ImageData、VoltageSignal、CurrentSignal、SoundSignal" in prompt
+    assert "禁止用 HAS_FEATURE 或 CAN_DETECT 替代信号链路" in prompt
+    assert "DataType -[FEEDS_CHECKER]-> Checker" in prompt
+    assert "data_current_real" in context["external_node_ids"]
+
+    parsed = app_module.load_graph_json(
+        '{"nodes":[{"id":"drop","label":"Feature","name":"电流跌落","properties":{}}],'
+        '"edges":[{"source":"data_current_real","target":"drop","type":"SIGNALS_TO","properties":{}}]}',
+        external_node_ids=context["external_node_ids"],
+    )
+    assert parsed["edges"][0]["source"] == "data_current_real"
 
 
 def test_demo_models_data_types_without_propagating_over_feed_edges():

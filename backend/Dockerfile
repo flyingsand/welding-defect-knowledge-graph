@@ -9,7 +9,7 @@ WORKDIR /app
 COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py welding_demo.py ./
+COPY app.py welding_demo.py checker_runtime.py interactive_demo.py ./
 
 RUN mkdir -p /data/uploads
 

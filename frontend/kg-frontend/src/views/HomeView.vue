@@ -173,7 +173,7 @@ onMounted(loadProjects)
             v-model="newProject.schema_def"
             type="textarea"
             :rows="4"
-            placeholder="定义需要提取的实体类型和关系类型，例如：&#10;实体类型：WeldingDefect、Sample、ImageData、VoltageSignal、CurrentSignal、SoundSignal&#10;关系类型：BELONGS_TO、HAS_IMAGE、HAS_SIGNAL、MAY_CAUSE、CAN_DETECT"
+            placeholder="定义需要提取的实体类型和关系类型，例如：&#10;实体类型：WeldingDefect、Sample、DataType、DetectionMethod、ProcessFactor、Feature&#10;关系类型：BELONGS_TO、HAS_IMAGE、HAS_SIGNAL、MAY_CAUSE、CAN_DETECT"
           />
         </el-form-item>
       </el-form>

@@ -6,10 +6,7 @@
 
 - `WeldingDefect`：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
 - `Sample`：一次焊接样本或实验样本。
-- `ImageData`：焊点图片、缺陷图片或视觉检测数据。
-- `VoltageSignal`：200ms 电压波形或电压特征。
-- `CurrentSignal`：200ms 电流波形或电流特征。
-- `SoundSignal`：200ms 声音波形或声学特征。
+- `DataType`：统一表示图片、电压、电流、声音及其他数据模态，通过 `properties.modality` 区分；禁止再创建 `ImageData`、`VoltageSignal`、`CurrentSignal`、`SoundSignal` 等专用类别。
 - `DetectionMethod`：图像检测、时序信号分析、多模态融合、深度学习分类等方法。
 - `ProcessFactor`：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素。
 - `Feature`：缺陷图像表现、波形异常、频谱特征或统计特征。
@@ -19,7 +16,9 @@
 - `BELONGS_TO`：样本属于某类缺陷。
 - `HAS_IMAGE`：样本包含图片数据。
 - `HAS_SIGNAL`：样本包含波形数据。
-- `HAS_FEATURE`：缺陷或数据具有某种特征。
+- `FEEDS_CHECKER`：`DataType` 向检查器提供输入数据。
+- `SIGNALS_TO`：检查器、异常或特征向下游节点传播运行时信号，应优先使用。
+- `HAS_FEATURE`：仅用于完全不参与运行时传播的静态特征归属；能使用 `SIGNALS_TO` 时不要使用。
 - `MAY_CAUSE`：工艺因素可能导致缺陷。
 - `CAN_DETECT`：检测方法可以检测缺陷或特征。
 - `USES_MODALITY`：检测方法使用图片、电压、电流或声音等模态。
