@@ -100,6 +100,67 @@ def test_checker_todos_survive_review_close_and_clear_only_confirmed_nodes(
     assert app_module.list_checker_todos("project-1") == []
 
 
+def test_normalized_detection_method_creates_checker_todo(
+    app_module, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(app_module, "DB_PATH", str(tmp_path / "normalized-todos.db"))
+    app_module.init_db()
+    db = app_module.get_db()
+    db.execute(
+        "INSERT INTO projects (id, name, created_at, updated_at) VALUES (?,?,?,?)",
+        ("project-1", "Project", "now", "now"),
+    )
+    db.commit()
+    db.close()
+
+    graph = app_module.load_graph_json(
+        '{"nodes":['
+        '{"id":"data","label":"DataType","name":"图像","properties":{}},'
+        '{"id":"method","label":"DetectionMethod","name":"图像灰度特征提取",'
+        '"properties":{"checker_key":"image_gray_feature","input_field":"image.pixels",'
+        '"input_type":"json","outputs":["image.gray_feature"],'
+        '"implementation_spec":"计算图像灰度特征并返回严重度"}},'
+        '{"id":"feature","label":"Feature","name":"图像灰度特征",'
+        '"properties":{"accepted_signals":["image.gray_feature"]}}'
+        '],"edges":['
+        '{"source":"method","target":"data","type":"USES_MODALITY","properties":{}},'
+        '{"source":"method","target":"feature","type":"CAN_DETECT","properties":{}}'
+        ']}'
+    )
+    assert next(node for node in graph["nodes"] if node["id"] == "method")["label"] == "Checker"
+    assert app_module.save_checker_todos("project-1", "upload-1", graph) == 1
+    assert app_module.list_checker_todos("project-1")[0]["checker_key"] == "image_gray_feature"
+
+
+def test_registered_checker_reference_does_not_create_todo_or_adapter(
+    app_module, monkeypatch, tmp_path
+):
+    monkeypatch.setattr(app_module, "DB_PATH", str(tmp_path / "registered-reference.db"))
+    app_module.init_db()
+    graph = {
+        "nodes": [{
+            "id": "checker-reference",
+            "label": "Checker",
+            "name": "电压范围检查器",
+            "properties": {
+                "checker_key": "voltage_range",
+                "input_field": "voltage.value",
+                "input_type": "float",
+                "outputs": ["untrusted.output"],
+                "implementation_spec": "",
+            },
+        }],
+        "edges": [],
+    }
+    app_module.validate_ai_checker_nodes(graph["nodes"])
+    properties = graph["nodes"][0]["properties"]
+    assert properties["registered_checker_reference"] is True
+    assert properties["outputs"] == ["voltage.low", "voltage.high"]
+    assert app_module.save_checker_todos("project-1", "upload-1", graph) == 0
+    app_module.add_adapter_previews("project-1", graph)
+    assert "adapter_preview" not in graph["nodes"][0]
+
+
 def test_ai_checker_metadata_is_structured_and_unique(app_module):
     node = checker_node()
     app_module.validate_ai_checker_nodes([node])

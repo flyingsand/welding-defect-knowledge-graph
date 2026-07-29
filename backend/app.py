@@ -521,6 +521,8 @@ def normalize_graph_data(
     result = {"nodes": nodes, "edges": valid_edges if drop_invalid_edges else edges}
     if validate_signal_filters or validate_checker_candidates:
         validate_ai_checker_relationships(nodes, result["edges"])
+    if validate_signal_filters:
+        validate_ai_executable_method_relationships(nodes, result["edges"])
     if signal_diagnostics:
         result["signal_diagnostics"] = signal_diagnostics
         suggestions = [item["suggestion"] for item in signal_diagnostics if item.get("suggestion")]
@@ -616,10 +618,40 @@ CHECKER_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]*$")
 ADAPTER_INPUT_TYPES = {"string", "float", "int", "bool", "json"}
 
 
+def validate_ai_executable_method_relationships(nodes, edges):
+    """Reject legacy method-to-feature modeling when no real Checker can back it."""
+    node_by_id = {node["id"]: node for node in nodes}
+    known_signals = set(signal_catalog())
+    for edge in edges:
+        if edge.get("type") not in {"CAN_DETECT", "HAS_FEATURE"}:
+            continue
+        source = node_by_id.get(edge.get("source"))
+        target = node_by_id.get(edge.get("target"))
+        if (
+            not source
+            or not target
+            or source.get("label") != "DetectionMethod"
+            or target.get("label") != "Feature"
+        ):
+            continue
+        accepted = (target.get("properties") or {}).get("accepted_signals")
+        if isinstance(accepted, list) and known_signals.intersection(accepted):
+            # A later deterministic pass can reuse the project's real Checker.
+            continue
+        raise GraphValidationError(
+            "executable_method_requires_checker",
+            f"具体检测方法“{source.get('name', source['id'])}”正在产生 Feature "
+            f"“{target.get('name', target['id'])}”，必须改为带 checker_key、input_field、"
+            "input_type、outputs、implementation_spec 的 Checker，并使用 "
+            "DataType -[FEEDS_CHECKER]-> Checker -[SIGNALS_TO]-> Feature",
+        )
+
+
 def validate_ai_checker_nodes(nodes, external_checker_keys=None):
     """Validate structured AI Checker metadata without accepting executable source."""
     seen = set()
-    registered = {item["key"] for item in checker_catalog()} | set(external_checker_keys or [])
+    registered_catalog = {item["key"]: item for item in checker_catalog()}
+    external_checker_keys = set(external_checker_keys or [])
     for node in nodes:
         if node.get("label") != "Checker":
             continue
@@ -633,10 +665,17 @@ def validate_ai_checker_nodes(nodes, external_checker_keys=None):
             raise GraphValidationError(
                 "invalid_checker_key", f"Checker {node.get('id')} 的 checker_key 格式无效"
             )
-        if checker_key in registered:
+        if checker_key in external_checker_keys:
             raise GraphValidationError(
                 "registered_checker_redeclared", f"Checker 已注册，AI 不得重复创建：{checker_key}"
             )
+        if checker_key in registered_catalog:
+            registered = registered_catalog[checker_key]
+            outputs = list(registered["outputs"])
+            implementation_spec = implementation_spec or registered.get("description") or (
+                f"调用已注册 Checker {checker_key}"
+            )
+            properties["registered_checker_reference"] = True
         if checker_key in seen:
             raise GraphValidationError("duplicate_checker_key", f"Checker key 重复：{checker_key}")
         seen.add(checker_key)
@@ -756,6 +795,8 @@ def add_adapter_previews(project_id, graph):
     for node in graph.get("nodes", []):
         if node.get("label") != "Checker":
             continue
+        if (node.get("properties") or {}).get("registered_checker_reference"):
+            continue
         node["adapter_preview"] = build_adapter_source(project_id, node)
         node["adapter_code_path"] = code_path
     return graph
@@ -770,6 +811,8 @@ def save_checker_todos(project_id, upload_id, graph):
         if node.get("label") != "Checker":
             continue
         properties = node.get("properties") or {}
+        if properties.get("registered_checker_reference"):
+            continue
         db.execute(
             "INSERT OR REPLACE INTO checker_todos "
             "(id, project_id, upload_id, node_id, checker_key, name, input_field, input_type, "
@@ -889,6 +932,8 @@ def write_confirmed_adapters(project_id, graph):
     results = []
     for node in graph.get("nodes", []):
         if node.get("label") != "Checker":
+            continue
+        if (node.get("properties") or {}).get("registered_checker_reference"):
             continue
         checker_key = (node.get("properties") or {}).get("checker_key", "")
         try:
@@ -1445,7 +1490,101 @@ def strip_json_markdown(content):
     return content
 
 
-def load_graph_json(content, drop_invalid_edges=False, external_node_ids=None):
+def reuse_external_checker_nodes(data, external_checker_ids_by_key=None):
+    """Replace AI-redeclared Checker nodes with their real project node IDs."""
+    checker_ids = external_checker_ids_by_key or {}
+    if not checker_ids or not isinstance(data, dict):
+        return data
+
+    replacements = {}
+    filtered_nodes = []
+    for node in data.get("nodes", []):
+        properties = node.get("properties") or {} if isinstance(node, dict) else {}
+        checker_key = properties.get("checker_key")
+        if (
+            isinstance(node, dict)
+            and node.get("label") == "Checker"
+            and checker_key in checker_ids
+            and node.get("id")
+        ):
+            replacements[node["id"]] = checker_ids[checker_key]
+            continue
+        filtered_nodes.append(node)
+
+    if not replacements:
+        return data
+    data = dict(data)
+    data["nodes"] = filtered_nodes
+    data["edges"] = [
+        {
+            **edge,
+            "source": replacements.get(edge.get("source"), edge.get("source")),
+            "target": replacements.get(edge.get("target"), edge.get("target")),
+        } if isinstance(edge, dict) else edge
+        for edge in data.get("edges", [])
+    ]
+    return data
+
+
+def normalize_ai_checker_candidates(data, external_data_type_ids=None):
+    """Normalize legacy method-shaped executable candidates before validation."""
+    if not isinstance(data, dict):
+        return data
+    nodes = data.get("nodes", [])
+    checker_ids = set()
+    data_type_ids = set(external_data_type_ids or []) | {
+        node.get("id") for node in nodes
+        if isinstance(node, dict) and node.get("label") == "DataType"
+    }
+    normalized_nodes = []
+    for node in nodes:
+        if not isinstance(node, dict):
+            normalized_nodes.append(node)
+            continue
+        properties = node.get("properties") or {}
+        has_checker_contract = all(
+            properties.get(key) for key in (
+                "checker_key", "input_field", "outputs", "implementation_spec",
+            )
+        )
+        if node.get("label") == "DetectionMethod" and has_checker_contract:
+            node = {**node, "label": "Checker"}
+        if node.get("label") == "Checker":
+            checker_ids.add(node.get("id"))
+        normalized_nodes.append(node)
+
+    normalized_edges = []
+    for edge in data.get("edges", []):
+        if not isinstance(edge, dict):
+            normalized_edges.append(edge)
+            continue
+        if edge.get("source") in checker_ids and edge.get("type") in {"CAN_DETECT", "HAS_FEATURE"}:
+            edge = {**edge, "type": "SIGNALS_TO"}
+        elif (
+            edge.get("source") in checker_ids
+            and edge.get("target") in data_type_ids
+            and edge.get("type") == "USES_MODALITY"
+        ):
+            edge = {
+                **edge,
+                "source": edge["target"],
+                "target": edge["source"],
+                "type": "FEEDS_CHECKER",
+            }
+        normalized_edges.append(edge)
+
+    normalized = dict(data)
+    if "nodes" in data:
+        normalized["nodes"] = normalized_nodes
+    if "edges" in data:
+        normalized["edges"] = normalized_edges
+    return normalized
+
+
+def load_graph_json(
+    content, drop_invalid_edges=False, external_node_ids=None,
+    external_checker_ids_by_key=None, external_data_type_ids=None,
+):
     """Parse and normalize graph JSON returned by the LLM."""
     content = strip_json_markdown(content)
     if not content:
@@ -1455,6 +1594,8 @@ def load_graph_json(content, drop_invalid_edges=False, external_node_ids=None):
         data = json.loads(content)
     except json.JSONDecodeError as e:
         raise JsonParseError(f"AI 返回内容不是合法 JSON：{e.msg}", content) from e
+    data = reuse_external_checker_nodes(data, external_checker_ids_by_key)
+    data = normalize_ai_checker_candidates(data, external_data_type_ids)
     return normalize_graph_data(data, drop_invalid_edges=drop_invalid_edges,
                                 validate_signal_filters=True, external_node_ids=external_node_ids)
 
@@ -1504,7 +1645,13 @@ def build_project_checker_context(graph):
             "id": node["id"], "label": node.get("label", "Checker"),
             "name": node.get("name", node["id"]), "checker_key": properties.get("checker_key"),
             "input_field": properties.get("input_field"),
-            "outputs": outputs_by_checker.get(properties.get("checker_key"), []),
+            # Prefer the live registry, but keep graph-declared outputs available
+            # during review before a generated Adapter has been implemented and
+            # loaded by a backend restart.
+            "outputs": outputs_by_checker.get(
+                properties.get("checker_key"),
+                properties.get("outputs") if isinstance(properties.get("outputs"), list) else [],
+            ),
             "thresholds": {key: value for key, value in properties.items() if key.endswith("_threshold")},
         })
     routing_edges = [
@@ -1538,8 +1685,11 @@ def build_checker_context_prompt(checker_context):
 - edges 可以直接引用上述 DataType 的真实 id，它们无需出现在本次输出的 nodes 数组中。
 - 只有输入文本明确包含词表之外的新数据模态时，才允许创建新的 DataType 节点，并应在 properties.modality 中写明稳定的英文模态名。
 - 新节点语义与某检查器 outputs 匹配时，使用其真实 id 作为 edge.source，新节点 id 作为 target，关系 type 必须是 SIGNALS_TO。
+- 只要新建的 Feature 的 accepted_signals 与某检查器 outputs 有交集，必须生成该 Checker -[SIGNALS_TO]-> Feature，不得只创建孤立 Feature。
+- Checker 的直接检测输出必须建模为 Feature，不得把“电压过高”“电流跌落”等一次检测结果直接建成 Anomaly。Anomaly 仅用于 Feature 进一步汇聚或解释得到的复合异常状态。
 - 数据进入检查器必须使用 DataType -[FEEDS_CHECKER]-> Checker；检查器输出及后续 ProcessFactor、Feature、Anomaly、WeldingDefect 之间的运行时传播必须使用 SIGNALS_TO。
-- 当信号表达电流、电压、速度、保护气体、表面状态等工艺状态时，优先生成或复用 ProcessFactor，并形成 Checker -[SIGNALS_TO]-> ProcessFactor -[SIGNALS_TO]-> Feature/Anomaly/WeldingDefect 的分层链路。
+- 文本描述可直接观测或计算的异常结果（如电压过高、电流跌落、声音能量突增、图像气孔置信度）时，优先生成具体 Feature，并形成 Checker -[SIGNALS_TO]-> Feature。
+- 文本描述工艺设定、材料、保护气体、表面状态等致因条件时使用 ProcessFactor；不要把同一含义同时生成为 Feature 和 ProcessFactor。
 - Checker 默认不得只连接最终 WeldingDefect。只有文本明确说明 Checker 直接输出缺陷分类结果时，才允许直连缺陷，并在 Checker properties.direct_defect_output 中写 true。
 - 只要关系表达检测结果、异常、特征或风险的传递，就必须使用 SIGNALS_TO，禁止用 HAS_FEATURE 或 CAN_DETECT 替代信号链路。
 - HAS_FEATURE 仅限完全不参与运行时传播的静态归属知识；能表达为信号链时不要生成 HAS_FEATURE。
@@ -1547,15 +1697,114 @@ def build_checker_context_prompt(checker_context):
 """
 
 
+def finalize_extracted_signal_routes(graph, checker_context=None):
+    """Make direct Checker outputs concrete Feature routes after LLM extraction."""
+    checker_outputs = {}
+    for checker in (checker_context or {}).get("checker_nodes", []):
+        outputs = checker.get("outputs")
+        if checker.get("id") and isinstance(outputs, list):
+            checker_outputs[checker["id"]] = {
+                key.strip() for key in outputs if isinstance(key, str) and key.strip()
+            }
+    for node in graph.get("nodes", []):
+        if not is_checker_node(node):
+            continue
+        outputs = (node.get("properties") or {}).get("outputs")
+        if isinstance(outputs, list):
+            checker_outputs[node["id"]] = {
+                key.strip() for key in outputs if isinstance(key, str) and key.strip()
+            }
+
+    node_by_id = {node["id"]: node for node in graph.get("nodes", [])}
+    rewritten_edges = []
+    for edge in graph.get("edges", []):
+        target = node_by_id.get(edge.get("target"))
+        if edge.get("type") != "CAN_DETECT" or not target or target.get("label") != "Feature":
+            rewritten_edges.append(edge)
+            continue
+        accepted = (target.get("properties") or {}).get("accepted_signals")
+        accepted_set = set(accepted) if isinstance(accepted, list) else set()
+        matching_checker_ids = [
+            checker_id for checker_id, outputs in checker_outputs.items()
+            if outputs & accepted_set
+        ]
+        if edge.get("source") in matching_checker_ids:
+            matching_checker_ids = [edge["source"]]
+        if not matching_checker_ids:
+            rewritten_edges.append(edge)
+            continue
+        rewritten_edges.extend({
+            "source": checker_id,
+            "target": edge["target"],
+            "type": "SIGNALS_TO",
+            "properties": {
+                **(edge.get("properties") or {}),
+                "generated_from": "CAN_DETECT",
+            },
+        } for checker_id in matching_checker_ids)
+    graph["edges"] = rewritten_edges
+
+    for edge in graph.get("edges", []):
+        outputs = checker_outputs.get(edge.get("source"), set())
+        target = node_by_id.get(edge.get("target"))
+        if edge.get("type") != "SIGNALS_TO" or not outputs or not target:
+            continue
+        accepted = (target.get("properties") or {}).get("accepted_signals")
+        accepted_set = set(accepted) if isinstance(accepted, list) else set()
+        if target.get("label") == "Anomaly" and outputs & accepted_set:
+            # A raw Checker result is an observable Feature. Anomaly is reserved
+            # for a later aggregation/interpretation layer.
+            target["label"] = "Feature"
+
+    existing = {
+        (edge.get("source"), edge.get("target"), edge.get("type"))
+        for edge in graph.get("edges", [])
+    }
+    for target in graph.get("nodes", []):
+        if target.get("label") != "Feature":
+            continue
+        accepted = (target.get("properties") or {}).get("accepted_signals")
+        if not isinstance(accepted, list) or not accepted:
+            continue
+        accepted_set = set(accepted)
+        for checker_id, outputs in checker_outputs.items():
+            identity = (checker_id, target["id"], "SIGNALS_TO")
+            if not outputs & accepted_set or identity in existing:
+                continue
+            graph.setdefault("edges", []).append({
+                "source": checker_id,
+                "target": target["id"],
+                "type": "SIGNALS_TO",
+                "properties": {"generated_from": "accepted_signals"},
+            })
+            existing.add(identity)
+    deduped_edges = []
+    seen_edges = set()
+    for edge in graph.get("edges", []):
+        identity = (
+            edge.get("source"), edge.get("target"), edge.get("type"),
+            json.dumps(edge.get("properties") or {}, ensure_ascii=False, sort_keys=True),
+        )
+        if identity in seen_edges:
+            continue
+        seen_edges.add(identity)
+        deduped_edges.append(edge)
+    graph["edges"] = deduped_edges
+    return graph
+
+
 def build_extraction_prompts(text, schema_def=None, repair_instruction=None, checker_context=None):
     """Build extraction prompts for graph JSON."""
     schema_instruction = "未提供额外图谱定义，请优先使用系统提示中的焊接缺陷检测知识图谱类型。"
     if schema_def and schema_def.strip():
         schema_instruction = f"""
-用户提供了以下图谱定义说明，请严格按照该定义提取实体和关系：
+用户提供了以下图谱定义说明，请在不违反运行时信号协议的前提下提取实体和关系：
 ---
 {schema_def}
 ---
+兼容性覆盖规则：旧定义中的 DetectionMethod 和 CAN_DETECT 仅表示不参与运行时的静态方法知识。
+凡是读取 DataType、执行特征提取/阈值规则/分类判断并产生 Feature 或缺陷信号的具体检测逻辑，
+必须建模为 Checker、FEEDS_CHECKER 和 SIGNALS_TO；此规则优先于上方旧定义。
 """
 
     system_prompt = f"""你是焊接缺陷检测知识图谱构建专家。请从用户文本中抽取实体和关系，并严格返回 JSON，不要输出解释性文字。
@@ -1568,9 +1817,10 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 - WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
 - Sample：一次焊接样本或实验样本。
 - DataType：统一表示图片、电压、电流、声音及其他数据模态；禁止使用 ImageData、VoltageSignal、CurrentSignal、SoundSignal 等专用类别。
-- DetectionMethod：图像检测、时序信号分析、多模态融合、深度学习分类等方法。
-- ProcessFactor：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素或其异常状态；可通过 accepted_signals 接收 Checker 信号并继续向缺陷传播。
-- Feature：缺陷图像表现、波形异常、频谱特征或统计特征。
+- DetectionMethod：仅表示论文、标准或知识描述中的抽象方法类别，不执行代码、不产生运行时信号。具体的图像处理、时序特征提取、阈值规则、分类器或检测算法必须建模为 Checker，而不是 DetectionMethod。
+- ProcessFactor：焊接参数设定、材料、保护气体、表面状态等致因工艺条件；可通过 accepted_signals 接收 Checker 信号并继续向缺陷传播。
+- Feature：文本明确支持的、可由输入直接观测或计算的具体检测结果，如电压过高、电流跌落、波形异常、频谱峰值或图像气孔置信度。不要创建“焊接特征”“异常特征”“检测结果”等无法计算、无法解释或与信号无关的空泛 Feature。
+- Anomaly：由一个或多个 Feature 进一步汇聚、组合或解释得到的复合异常状态；不得用来替代 Checker 的直接 Feature 输出。
 - Checker：从 DataType 输入中检测条件并发射稳定信号 key 的 Python 检查器。
 
 关系类型优先使用：
@@ -1581,7 +1831,7 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 - HAS_SIGNAL：样本包含波形数据。
 - HAS_FEATURE：仅用于不参与运行时传播的静态特征归属；能使用 SIGNALS_TO 时不要使用它。
 - MAY_CAUSE：工艺因素可能导致缺陷。
-- CAN_DETECT：检测方法可以检测缺陷或特征。
+- CAN_DETECT：仅用于抽象 DetectionMethod 与缺陷类别之间不参与运行时的静态知识。不得用于具体算法到 Feature；具体算法必须是 Checker，并使用 SIGNALS_TO。
 - USES_MODALITY：检测方法使用图片、电压、电流或声音等模态。
 
 输出 JSON 格式：
@@ -1589,13 +1839,13 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
   "nodes": [
     {{"id": "data_voltage", "label": "DataType", "name": "电压数据", "properties": {{"modality": "voltage"}}}},
     {{"id": "checker_voltage_high", "label": "Checker", "name": "高电压检查器", "properties": {{"checker_key": "voltage_high_checker", "input_field": "voltage.value", "input_type": "float", "outputs": ["voltage.high"], "implementation_spec": "检测焊接电压是否高于文档规定阈值并返回 0~1 严重度"}}}},
-    {{"id": "factor_voltage_high", "label": "ProcessFactor", "name": "焊接电压过高", "properties": {{"accepted_signals": ["voltage.high"], "accepted_signals_reason": "该工艺因素表达高电压状态"}}}},
+    {{"id": "feature_voltage_high", "label": "Feature", "name": "焊接电压过高", "properties": {{"accepted_signals": ["voltage.high"], "accepted_signals_reason": "该可观测特征与检查器输出 voltage.high 精确对应", "description": "焊接电压超过正常范围的检测结果"}}}},
     {{"id": "defect_burnthrough", "label": "WeldingDefect", "name": "烧穿", "properties": {{"accepted_signals": ["voltage.high"]}}}}
   ],
   "edges": [
     {{"source": "data_voltage", "target": "checker_voltage_high", "type": "FEEDS_CHECKER", "properties": {{}}}},
-    {{"source": "checker_voltage_high", "target": "factor_voltage_high", "type": "SIGNALS_TO", "properties": {{}}}},
-    {{"source": "factor_voltage_high", "target": "defect_burnthrough", "type": "SIGNALS_TO", "properties": {{}}}}
+    {{"source": "checker_voltage_high", "target": "feature_voltage_high", "type": "SIGNALS_TO", "properties": {{}}}},
+    {{"source": "feature_voltage_high", "target": "defect_burnthrough", "type": "SIGNALS_TO", "properties": {{}}}}
   ]
 }}
 
@@ -1607,15 +1857,15 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 5. 不要人为限制实体和关系数量；在输入文本支持的范围内尽量完整抽取重要实体、特征和关系。
 6. properties 中的 description 应简洁，不要复制长段原文。
 7. 如果文本中出现图片路径、波形路径、采样窗口、采样率、缺陷标签，请写入 properties。
-8. 如果文本只描述理论知识，也要抽取缺陷、特征、工艺因素和检测方法。
+8. 如果文本只描述理论知识，也要抽取缺陷、特征和工艺因素。纯抽象方法类别可使用 DetectionMethod；只要方法包含输入模态、特征计算、阈值、规则或分类输出，就必须使用 Checker。
 9. 不要只抽取“焊接缺陷”“检测方法”这类高层概念；优先抽取文本中的具体缺陷名称、具体检测方法、具体传感器/模态、具体特征指标和异常表现。
-10. Feature 是重要实体类型，图像表现、波形异常、频谱特征、统计指标、异常分数、AUC、阈值规则等都应优先作为 Feature 节点。
+10. Feature 只表示文本明确支持且可观测、可计算、可解释的具体结果，例如电压过高、电流跌落、图像孔洞、频谱峰值、统计指标或异常分数。不得创建名称空泛、没有检测含义、没有文本依据或不能连接任何数据/Checker/下游实体的 Feature。
 11. 不要编造输入文本之外的具体实验数值。
 12. 关系的 source 和 target 必须引用本次 nodes 中声明的节点 id，或上方既有检查器/DataType 的真实 id。
 13. 对新生成的 ProcessFactor、Feature、Anomaly、WeldingDefect 下游节点，只有能从受信任目录精确匹配信号，或本次同时创建了发射该 key 的 Checker 时，才写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。无法精确确定时省略该属性（表示接收全部），不要仅凭节点名称猜测或虚构信号。
 14. 当前目录没有所需信号、且文本明确给出了输入模态与要检测的业务条件时，应创建新的 Checker 节点。checker_key 使用小写稳定标识；input_field 为点分隔输入路径；input_type 只能是 string、float、int、bool、json；outputs 为稳定信号 key 数组；implementation_spec 用中文明确说明开发者必须实现的条件、输出和严重度含义。
 15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。
-16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。信号表达工艺状态时，必须优先连接 ProcessFactor，再由 ProcessFactor 连接 Feature、Anomaly 或 WeldingDefect。
+16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。若下游是可直接观测或计算的异常结果，必须生成 Checker -> Feature；若是工艺设定、材料或环境致因条件才使用 ProcessFactor。Feature 的 accepted_signals 与 Checker outputs 有交集时，必须存在 Checker -[SIGNALS_TO]-> Feature。不得生成 Checker -> Anomaly 来替代这一级 Feature。
 17. 新 Checker 默认不能只有 Checker -[SIGNALS_TO]-> WeldingDefect 的直连关系；应建立 Checker -> ProcessFactor/Feature/Anomaly -> WeldingDefect 的分层链路。只有文本明确表示 Checker 直接输出缺陷分类时，才可设置 properties.direct_defect_output=true 后直连缺陷。
 18. 不得复制上方已有 Checker；文本没有明确业务依据时不要为了凑端点创建 Checker。"""
 
@@ -1718,6 +1968,18 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
     max_chars = 5000
     if len(text) > max_chars:
         text = text[:max_chars] + "\n...(truncated)"
+    checker_context = checker_context or {}
+    graph_load_kwargs = {
+        "external_node_ids": checker_context.get("external_node_ids", []),
+        "external_data_type_ids": [
+            item["id"] for item in checker_context.get("data_type_nodes", []) if item.get("id")
+        ],
+        "external_checker_ids_by_key": {
+            item["checker_key"]: item["id"]
+            for item in checker_context.get("checker_nodes", [])
+            if item.get("checker_key") and item.get("id")
+        },
+    }
 
     try:
         if model is None:
@@ -1727,17 +1989,15 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
         try:
             request_kwargs = {"checker_context": checker_context} if checker_context else {}
             content = request_graph_extraction(client, model, text, schema_def, **request_kwargs)
-            external_ids = (checker_context or {}).get("external_node_ids", [])
-            return load_graph_json(content, external_node_ids=external_ids)
+            return load_graph_json(content, **graph_load_kwargs)
         except JsonParseError as parse_error:
             print(f"LLM extraction repairing JSON: {parse_error}")
             repaired = request_json_repair(client, model, parse_error.content, str(parse_error))
-            return load_graph_json(repaired, external_node_ids=(checker_context or {}).get("external_node_ids", []))
+            return load_graph_json(repaired, **graph_load_kwargs)
         except GraphValidationError as validation_error:
             if validation_error.code == "missing_edge_node":
                 print(f"LLM extraction dropping invalid edges: {validation_error}")
-                return load_graph_json(content, drop_invalid_edges=True,
-                                       external_node_ids=(checker_context or {}).get("external_node_ids", []))
+                return load_graph_json(content, drop_invalid_edges=True, **graph_load_kwargs)
             print(f"LLM extraction retrying with validation guidance: {validation_error}")
             repaired_content = request_graph_extraction(
                 client,
@@ -1751,7 +2011,7 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
                 ),
                 **({"checker_context": checker_context} if checker_context else {}),
             )
-            return load_graph_json(repaired_content, external_node_ids=(checker_context or {}).get("external_node_ids", []))
+            return load_graph_json(repaired_content, **graph_load_kwargs)
         except LLMTruncatedError as truncated_error:
             print(f"LLM extraction retrying with shorter input: {truncated_error}")
             shorter_text = text[:3000] + ("\n...(truncated)" if len(text) > 3000 else "")
@@ -1763,7 +2023,7 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
                 repair_instruction="上一次输出被截断。请保持 JSON 完整，properties 简洁，优先保留文本中最明确的信息。",
                 **({"checker_context": checker_context} if checker_context else {}),
             )
-            return load_graph_json(content, external_node_ids=(checker_context or {}).get("external_node_ids", []))
+            return load_graph_json(content, **graph_load_kwargs)
     except Exception as e:
         print(f"LLM extraction error: {e}")
         traceback.print_exc()
@@ -1780,7 +2040,8 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None, checker_co
     if len(text) <= chunk_chars:
         graph = extract_entities_single_pass(text, schema_def, llm_config=llm_config,
                                              checker_context=checker_context)
-        return remap_graph_node_ids(graph, (checker_context or {}).get("external_node_ids", []))
+        graph = remap_graph_node_ids(graph, (checker_context or {}).get("external_node_ids", []))
+        return finalize_extracted_signal_routes(graph, checker_context)
 
     chunks = split_text_chunks(
         text,
@@ -1817,7 +2078,8 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None, checker_co
 
     graphs = [graphs_by_idx[idx] for idx in sorted(graphs_by_idx)]
     external_ids = (checker_context or {}).get("external_node_ids", [])
-    return remap_graph_node_ids(merge_graph_data(graphs, external_ids), external_ids)
+    graph = remap_graph_node_ids(merge_graph_data(graphs, external_ids), external_ids)
+    return finalize_extracted_signal_routes(graph, checker_context)
 
 
 # ── Neo4j Graph Operations ─────────────────────────────

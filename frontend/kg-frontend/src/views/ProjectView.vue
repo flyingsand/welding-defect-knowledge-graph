@@ -813,7 +813,7 @@ onUnmounted(stopCheckerFlow)
                 v-model="uploadSchemaDef"
                 type="textarea"
                 :rows="3"
-                placeholder="图谱定义说明（可选）：建议使用 WeldingDefect、Sample、DataType、DetectionMethod、ProcessFactor、Feature"
+                placeholder="图谱定义说明（可选）：建议使用 WeldingDefect、Sample、DataType、Checker、ProcessFactor、Feature"
                 style="margin-top: 12px"
               />
 
@@ -1411,7 +1411,7 @@ onUnmounted(stopCheckerFlow)
         v-model="schemaDefEdit"
         type="textarea"
         :rows="8"
-        placeholder="定义需要提取的实体类型和关系类型，例如：&#10;实体类型：WeldingDefect、Sample、DataType、DetectionMethod、ProcessFactor、Feature&#10;关系类型：BELONGS_TO、HAS_IMAGE、HAS_SIGNAL、MAY_CAUSE、CAN_DETECT"
+        placeholder="定义需要提取的实体类型和关系类型，例如：&#10;实体类型：WeldingDefect、Sample、DataType、Checker、ProcessFactor、Feature&#10;关系类型：BELONGS_TO、HAS_IMAGE、HAS_SIGNAL、FEEDS_CHECKER、SIGNALS_TO、MAY_CAUSE"
       />
       <template #footer>
         <el-button @click="showSchemaDialog = false">取消</el-button>

@@ -12,7 +12,8 @@ WELDING_SCHEMA_DEF = """实体类型：
 - WeldingDefect：焊接缺陷类别，如气孔、裂纹、未焊透、夹渣、咬边、烧穿。
 - Sample：一次焊接样本，关联缺陷类别和多模态数据。
 - DataType：统一表示图片、电压、电流、声音等数据模态，通过 properties.modality 区分。
-- DetectionMethod：检测方法，如图像检测、时序信号分析、多模态融合。
+- Checker：读取 DataType 并执行图像处理、时序特征提取、阈值规则或分类判断的具体检测逻辑。
+- DetectionMethod：仅表示不参与运行时的抽象方法类别；具体可执行检测逻辑必须使用 Checker。
 - ProcessFactor：工艺因素，如电流、电压、焊接速度、保护气体、材料状态。
 - Feature：缺陷表现或信号特征。
 
@@ -20,14 +21,16 @@ WELDING_SCHEMA_DEF = """实体类型：
 - BELONGS_TO：样本属于某类缺陷。
 - HAS_IMAGE：样本包含图片数据。
 - HAS_SIGNAL：样本包含电压、电流或声音波形。
+- FEEDS_CHECKER：DataType 向 Checker 提供输入。
 - SIGNALS_TO：特征或异常信号向下游缺陷风险传播，优先于 HAS_FEATURE。
 - HAS_FEATURE：仅表示不参与运行时传播的静态特征归属。
 - MAY_CAUSE：工艺因素可能导致某类缺陷。
-- CAN_DETECT：检测方法可以检测某类缺陷或特征。
-- USES_MODALITY：检测方法使用某类数据模态。
+- CAN_DETECT：仅表示抽象 DetectionMethod 可以检测某类缺陷的静态知识，不得连接具体 Feature。
+- USES_MODALITY：抽象 DetectionMethod 使用某类数据模态。
 
 抽取要求：
-优先围绕焊接缺陷、成因因素、图像表现、波形异常、检测方法、多模态样本来抽取实体和关系。
+优先围绕焊接缺陷、成因因素、图像表现、波形异常、Checker 和多模态样本来抽取实体和关系。
+凡是读取数据并产生 Feature 的具体检测或特征提取方法，必须生成 DataType -[FEEDS_CHECKER]-> Checker -[SIGNALS_TO]-> Feature。
 关系类型请尽量使用上述英文大写关系名。"""
 
 WELDING_DEMO_GRAPH = {

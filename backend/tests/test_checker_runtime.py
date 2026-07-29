@@ -1,5 +1,7 @@
 import uuid
 
+import pytest
+
 from checker_runtime import SignalRuntime, checker_catalog, project_runtime, signal_catalog
 from interactive_demo import INTERACTIVE_DEMO_GRAPH
 
@@ -21,8 +23,19 @@ def test_ai_prompts_include_complete_signal_catalog_and_routing_protocol(app_mod
     assert "禁止通配符" in extraction_prompt
     assert "SIGNALS_TO" in extraction_prompt
     assert "Checker -> ProcessFactor/Feature/Anomaly -> WeldingDefect" in extraction_prompt
-    assert "信号表达工艺状态时，必须优先连接 ProcessFactor" in extraction_prompt
-    assert '"target": "factor_voltage_high"' in extraction_prompt
+    assert "不得生成 Checker -> Anomaly" in extraction_prompt
+    assert "不得创建名称空泛" in extraction_prompt
+    assert '"target": "feature_voltage_high"' in extraction_prompt
+
+
+def test_legacy_project_schema_cannot_override_checker_runtime_protocol(app_module):
+    prompt, user_prompt = app_module.build_extraction_prompts(
+        "计算电压统计特征",
+        schema_def="实体类型：DetectionMethod、Feature\n关系类型：CAN_DETECT",
+    )
+    assert "具体的图像处理、时序特征提取、阈值规则、分类器或检测算法必须建模为 Checker" in prompt
+    assert "兼容性覆盖规则" in user_prompt
+    assert "此规则优先于上方旧定义" in user_prompt
 
 
 def test_ai_semantics_select_exact_voltage_direction(app_module):
@@ -196,6 +209,160 @@ def test_project_checker_context_is_in_extraction_prompt_and_reuses_real_id(app_
     )
     assert [node["id"] for node in duplicate["nodes"]] == ["low"]
     assert duplicate["signal_diagnostics"][0]["code"] == "protected_checker_redeclared"
+
+
+def test_project_checker_context_keeps_graph_declared_outputs_before_restart(app_module):
+    context = app_module.build_project_checker_context({
+        "nodes": [{
+            "id": "checker_custom_real",
+            "label": "Checker",
+            "name": "自定义检查器",
+            "properties": {
+                "checker_key": "not_loaded_until_restart",
+                "input_field": "voltage.value",
+                "outputs": ["voltage.custom_high"],
+            },
+        }],
+        "edges": [],
+    })
+    assert context["checker_nodes"][0]["outputs"] == ["voltage.custom_high"]
+
+
+def test_ai_redeclared_checker_is_reused_by_key_and_edges_are_rewritten(app_module):
+    graph = app_module.load_graph_json(
+        '{"nodes":['
+        '{"id":"duplicate_checker","label":"Checker","name":"重复电压检查器",'
+        '"properties":{"checker_key":"voltage_range"}},'
+        '{"id":"high","label":"Feature","name":"电压过高",'
+        '"properties":{"accepted_signals":["voltage.high"]}}'
+        '],"edges":['
+        '{"source":"duplicate_checker","target":"high","type":"SIGNALS_TO","properties":{}}'
+        ']}',
+        external_node_ids=["checker_voltage_real"],
+        external_checker_ids_by_key={"voltage_range": "checker_voltage_real"},
+    )
+    assert [node["id"] for node in graph["nodes"]] == ["high"]
+    assert graph["edges"][0]["source"] == "checker_voltage_real"
+    assert graph["edges"][0]["target"] == "high"
+
+
+def test_checker_signal_route_promotes_direct_anomaly_to_feature_and_fills_edge(app_module):
+    context = {
+        "checker_nodes": [{
+            "id": "checker_voltage_real",
+            "checker_key": "voltage_range",
+            "outputs": ["voltage.low", "voltage.high"],
+        }],
+    }
+    graph = {
+        "nodes": [
+            {
+                "id": "high",
+                "label": "Anomaly",
+                "name": "电压过高",
+                "properties": {"accepted_signals": ["voltage.high"]},
+            },
+            {
+                "id": "low",
+                "label": "Feature",
+                "name": "电压过低",
+                "properties": {"accepted_signals": ["voltage.low"]},
+            },
+        ],
+        "edges": [{
+            "source": "checker_voltage_real",
+            "target": "high",
+            "type": "SIGNALS_TO",
+            "properties": {},
+        }],
+    }
+    result = app_module.finalize_extracted_signal_routes(graph, context)
+    assert result["nodes"][0]["label"] == "Feature"
+    assert {
+        (edge["source"], edge["target"], edge["type"])
+        for edge in result["edges"]
+    } == {
+        ("checker_voltage_real", "high", "SIGNALS_TO"),
+        ("checker_voltage_real", "low", "SIGNALS_TO"),
+    }
+
+
+def test_can_detect_feature_route_is_replaced_with_real_checker_signal(app_module):
+    graph = {
+        "nodes": [
+            {
+                "id": "method_voltage",
+                "label": "DetectionMethod",
+                "name": "电压阈值检测",
+                "properties": {},
+            },
+            {
+                "id": "high",
+                "label": "Feature",
+                "name": "电压过高",
+                "properties": {"accepted_signals": ["voltage.high"]},
+            },
+        ],
+        "edges": [{
+            "source": "method_voltage",
+            "target": "high",
+            "type": "CAN_DETECT",
+            "properties": {},
+        }],
+    }
+    result = app_module.finalize_extracted_signal_routes(graph, {
+        "checker_nodes": [{
+            "id": "checker_voltage_real",
+            "checker_key": "voltage_range",
+            "outputs": ["voltage.low", "voltage.high"],
+        }],
+    })
+    assert result["edges"] == [{
+        "source": "checker_voltage_real",
+        "target": "high",
+        "type": "SIGNALS_TO",
+        "properties": {"generated_from": "CAN_DETECT"},
+    }]
+
+
+def test_structured_detection_method_is_normalized_to_checker_contract(app_module):
+    graph = app_module.load_graph_json(
+        '{"nodes":['
+        '{"id":"custom","label":"DetectionMethod","name":"灰度差特征提取",'
+        '"properties":{"checker_key":"gray_difference_checker","input_field":"image.pixels",'
+        '"input_type":"json","outputs":["image.gray_difference"],'
+        '"implementation_spec":"计算图像左右灰度差并输出严重度"}},'
+        '{"id":"feature","label":"Feature","name":"左右灰度差",'
+        '"properties":{"accepted_signals":["image.gray_difference"]}}'
+        '],"edges":['
+        '{"source":"custom","target":"data_image_real","type":"USES_MODALITY","properties":{}},'
+        '{"source":"custom","target":"feature","type":"CAN_DETECT","properties":{}}'
+        ']}',
+        external_node_ids=["data_image_real"],
+        external_data_type_ids=["data_image_real"],
+    )
+    checker = next(node for node in graph["nodes"] if node["id"] == "custom")
+    assert checker["label"] == "Checker"
+    assert {
+        (edge["source"], edge["target"], edge["type"])
+        for edge in graph["edges"]
+    } == {
+        ("data_image_real", "custom", "FEEDS_CHECKER"),
+        ("custom", "feature", "SIGNALS_TO"),
+    }
+
+
+def test_unbacked_detection_method_feature_route_requires_checker_candidate(app_module):
+    with pytest.raises(app_module.GraphValidationError) as exc:
+        app_module.load_graph_json(
+            '{"nodes":['
+            '{"id":"method","label":"DetectionMethod","name":"统计特征提取","properties":{}},'
+            '{"id":"feature","label":"Feature","name":"标准差","properties":{}}'
+            '],"edges":['
+            '{"source":"method","target":"feature","type":"CAN_DETECT","properties":{}}'
+            ']}'
+        )
+    assert exc.value.code == "executable_method_requires_checker"
 
 
 def test_existing_data_types_are_passed_to_ai_and_reused_as_edge_endpoints(app_module):
