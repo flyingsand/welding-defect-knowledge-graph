@@ -75,6 +75,8 @@ const relationshipForm = ref({ source: '', target: '', type: '', properties: [] 
 const originalRelationship = ref<any>(null)
 const activeTab = ref('graph')
 const schemaDefEdit = ref('')
+const signalCodePath = ref('')
+const signalPathSaving = ref(false)
 const showSchemaDialog = ref(false)
 const showReviewDialog = ref(false)
 const reviewSubmitting = ref(false)
@@ -157,6 +159,7 @@ async function loadAll() {
     uploads.value = uRes.data
     stats.value = sRes.data
     schemaDefEdit.value = project.value.schema_def || ''
+    signalCodePath.value = project.value.signal_code_path || ''
   } catch (e) {
     ElMessage.error('加载项目数据失败')
   } finally {
@@ -215,9 +218,18 @@ async function handleConfirmReview() {
   try {
     const res = await confirmUpload(projectId.value, reviewUploadId.value, reviewGraph.value)
     showReviewDialog.value = false
-    ElMessage.success(
-      `审核完成：已添加 ${res.data.node_count} 个实体、${res.data.edge_count} 条关系`
-    )
+    const adapterResults = res.data.adapter_results || []
+    const adapterWritten = adapterResults.filter((item: any) => item.status === 'implementation_required').length
+    const adapterFailed = adapterResults.filter((item: any) => item.status === 'write_failed').length
+    const adapterText = adapterResults.length
+      ? `；Adapter ${adapterWritten} 个已生成、${adapterFailed} 个失败`
+      : ''
+    ElMessage.success(`审核完成：已添加 ${res.data.node_count} 个实体、${res.data.edge_count} 条关系${adapterText}`)
+    if (adapterWritten) ElMessage.warning('生成的 Checker 仍需按功能说明补齐实现，并重启后端后生效')
+    if (adapterFailed) {
+      const firstError = adapterResults.find((item: any) => item.status === 'write_failed')?.error
+      ElMessage.error(`Adapter 写入失败，Checker 节点已保留${firstError ? `：${firstError}` : ''}`)
+    }
     await loadAll()
   } catch (e: any) {
     ElMessage.error('提交审核结果失败：' + (e.response?.data?.error || e.message))
@@ -368,6 +380,7 @@ async function handleSaveSchema() {
       name: project.value.name,
       description: project.value.description,
       schema_def: schemaDefEdit.value,
+      signal_code_path: signalCodePath.value,
     })
     ElMessage.success('图谱定义已保存')
     showSchemaDialog.value = false
@@ -375,6 +388,39 @@ async function handleSaveSchema() {
   } catch (e) {
     ElMessage.error('保存失败')
   }
+}
+
+async function saveSignalCodePath() {
+  signalPathSaving.value = true
+  try {
+    await updateProject(projectId.value, {
+      name: project.value.name,
+      description: project.value.description,
+      schema_def: project.value.schema_def || '',
+      signal_code_path: signalCodePath.value.trim(),
+    })
+    project.value.signal_code_path = signalCodePath.value.trim()
+    ElMessage.success('信号 Python 脚本地址已保存')
+  } catch (e: any) {
+    ElMessage.error('保存代码地址失败：' + (e.response?.data?.error || e.message))
+  } finally {
+    signalPathSaving.value = false
+  }
+}
+
+const managedCheckerProperties = new Set([
+  'checker_key', 'input_field', 'input_type', 'outputs', 'implementation_spec',
+  'adapter_status', 'adapter_code_path', 'adapter_generated_at', 'adapter_error',
+])
+
+function isManagedCheckerProperty(key: string) {
+  return nodeForm.value.label === 'Checker' && managedCheckerProperties.has(key)
+}
+
+function adapterStatusText(status: string) {
+  if (status === 'implementation_required') return '待实现并重启'
+  if (status === 'write_failed') return '写入失败'
+  return status || '尚未生成'
 }
 
 function handleNodeClick(node: any) {
@@ -806,6 +852,17 @@ onUnmounted(stopCheckerFlow)
           <!-- Settings Tab -->
           <el-tab-pane label="设置" name="settings">
             <div class="panel-section settings-actions">
+              <div class="signal-path-setting">
+                <strong>信号 Python 脚本</strong>
+                <el-input
+                  v-model="signalCodePath"
+                  placeholder="相对路径，如 project_a/signals.py"
+                />
+                <span class="form-help">路径相对于后端 SIGNAL_SOURCE_ROOT；AI Checker 的 Adapter 将写入该文件。</span>
+                <el-button type="primary" :loading="signalPathSaving" @click="saveSignalCodePath">
+                  保存代码地址
+                </el-button>
+              </div>
               <el-button type="primary" @click="showSchemaDialog = true">
                 <el-icon><Edit /></el-icon>
                 编辑图谱定义
@@ -930,6 +987,23 @@ onUnmounted(stopCheckerFlow)
     <el-drawer v-model="selectedNode" title="编辑节点" :size="420" direction="rtl">
       <template v-if="selectedNode">
         <el-form label-position="top">
+          <el-alert
+            v-if="nodeForm.label === 'Checker'"
+            :type="nodeForm.properties.find(row => row.key === 'adapter_status')?.value === 'write_failed' ? 'error' : 'warning'"
+            :closable="false"
+            show-icon
+            class="checker-detail-alert"
+          >
+            <template #title>
+              Adapter：{{ adapterStatusText(String(nodeForm.properties.find(row => row.key === 'adapter_status')?.value || '')) }}
+            </template>
+            <p><strong>代码地址：</strong>{{ nodeForm.properties.find(row => row.key === 'adapter_code_path')?.value || project.signal_code_path || '未配置' }}</p>
+            <p><strong>实现功能：</strong>{{ nodeForm.properties.find(row => row.key === 'implementation_spec')?.value || '未提供' }}</p>
+            <p><strong>输出信号：</strong>{{ nodeForm.properties.find(row => row.key === 'outputs')?.value || '未提供' }}</p>
+            <p v-if="nodeForm.properties.find(row => row.key === 'adapter_error')?.value">
+              <strong>错误：</strong>{{ nodeForm.properties.find(row => row.key === 'adapter_error')?.value }}
+            </p>
+          </el-alert>
           <el-form-item label="节点 ID">
             <el-input v-model="nodeForm.id" disabled />
             <div class="form-help">由系统自动生成，创建后不可修改</div>
@@ -943,11 +1017,11 @@ onUnmounted(stopCheckerFlow)
           <el-form-item label="Properties">
             <div class="property-editor">
               <div v-for="(row, index) in nodeForm.properties" :key="index" class="property-row">
-                <el-input v-model="row.key" placeholder="属性名" />
-                <el-select v-model="row.type"><el-option label="文本" value="string" /><el-option label="文本列表" value="string_list" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select>
-                <el-select v-if="row.type === 'boolean'" v-model="row.value"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select>
-                <el-input v-else v-model="row.value" placeholder="属性值" />
-                <el-button text type="danger" @click="nodeForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button>
+                <el-input v-model="row.key" placeholder="属性名" :disabled="isManagedCheckerProperty(row.key)" />
+                <el-select v-model="row.type" :disabled="isManagedCheckerProperty(row.key)"><el-option label="文本" value="string" /><el-option label="文本列表" value="string_list" /><el-option label="数字" value="number" /><el-option label="布尔" value="boolean" /></el-select>
+                <el-select v-if="row.type === 'boolean'" v-model="row.value" :disabled="isManagedCheckerProperty(row.key)"><el-option label="true" :value="true" /><el-option label="false" :value="false" /></el-select>
+                <el-input v-else v-model="row.value" placeholder="属性值" :disabled="isManagedCheckerProperty(row.key)" />
+                <el-button v-if="!isManagedCheckerProperty(row.key)" text type="danger" @click="nodeForm.properties.splice(index, 1)"><el-icon><Close /></el-icon></el-button>
               </div>
               <el-button text type="primary" @click="addProperty(nodeForm.properties)"><el-icon><Plus /></el-icon>添加属性</el-button>
             </div>
@@ -1067,6 +1141,13 @@ onUnmounted(stopCheckerFlow)
               <span v-if="node.properties?.accepted_signals_uncertainty" class="signal-review-note is-warning">
                 审核提示：{{ node.properties.accepted_signals_uncertainty }}
               </span>
+              <div v-if="node.label === 'Checker'" class="checker-review-card">
+                <div><strong>目标脚本：</strong>{{ node.adapter_code_path || '未配置（确认后节点保留，但 Adapter 写入会失败）' }}</div>
+                <div><strong>输入：</strong>{{ node.properties.input_field }}（{{ node.properties.input_type }}）</div>
+                <div><strong>输出：</strong>{{ (node.properties.outputs || []).join(', ') }}</div>
+                <div><strong>应实现功能：</strong>{{ node.properties.implementation_spec }}</div>
+                <el-input :model-value="node.adapter_preview" type="textarea" :rows="9" readonly />
+              </div>
             </div>
             <el-button text type="danger" circle aria-label="删除节点" @click="removeReviewNode(node.id)">
               <el-icon><Close /></el-icon>
@@ -1268,6 +1349,14 @@ onUnmounted(stopCheckerFlow)
   margin-left: 0;
 }
 
+.signal-path-setting {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #ebeef5;
+}
+
 .right-panel {
   position: relative;
   flex: 1;
@@ -1300,6 +1389,28 @@ onUnmounted(stopCheckerFlow)
   color: #909399;
   font-size: 12px;
   line-height: 1.4;
+}
+
+.checker-detail-alert {
+  margin-bottom: 16px;
+}
+
+.checker-detail-alert p {
+  margin: 6px 0 0;
+  line-height: 1.45;
+}
+
+.checker-review-card {
+  width: 100%;
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid #e6a23c;
+  border-radius: 8px;
+  background: #fdf6ec;
+}
+
+.checker-review-card > div {
+  margin-bottom: 6px;
 }
 
 :deep(.el-form-item .el-select) {

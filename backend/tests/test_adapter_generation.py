@@ -1,0 +1,103 @@
+from pathlib import Path
+
+import pytest
+
+
+def checker_node(key="temperature_spike_checker"):
+    return {
+        "id": "checker-new",
+        "label": "Checker",
+        "name": "温度突增检查器",
+        "properties": {
+            "checker_key": key,
+            "input_field": "temperature.value",
+            "input_type": "float",
+            "outputs": ["temperature.spike"],
+            "implementation_spec": "检测温度是否异常突增并返回 0~1 严重度",
+        },
+    }
+
+
+def test_signal_path_stays_inside_configured_root(app_module, monkeypatch, tmp_path):
+    root = tmp_path / "signals"
+    root.mkdir()
+    script = root / "project_a" / "signals.py"
+    script.parent.mkdir()
+    script.write_text("# signal source\n", encoding="utf-8")
+    monkeypatch.setattr(app_module, "SIGNAL_SOURCE_ROOT", str(root))
+
+    assert app_module.normalize_signal_code_path("project_a/signals.py") == "project_a/signals.py"
+    for invalid in ("/tmp/signals.py", "../signals.py", "project_a/signals.txt"):
+        with pytest.raises(app_module.GraphValidationError):
+            app_module.normalize_signal_code_path(invalid)
+    with pytest.raises(app_module.GraphValidationError):
+        app_module.normalize_signal_code_path("missing.py")
+
+
+def test_ai_checker_metadata_is_structured_and_unique(app_module):
+    node = checker_node()
+    app_module.validate_ai_checker_nodes([node])
+    assert node["properties"]["input_type"] == "float"
+
+    duplicate = checker_node()
+    duplicate["id"] = "checker-duplicate"
+    with pytest.raises(app_module.GraphValidationError) as exc:
+        app_module.validate_ai_checker_nodes([node, duplicate])
+    assert exc.value.code == "duplicate_checker_key"
+
+
+def test_ai_checker_requires_typed_input_and_output_routing(app_module):
+    node = checker_node()
+    graph = {
+        "nodes": [
+            {"id": "data-temperature", "label": "DataType", "name": "温度", "properties": {}},
+            node,
+            {"id": "feature-spike", "label": "Feature", "name": "温度突增", "properties": {}},
+        ],
+        "edges": [
+            {
+                "source": "data-temperature", "target": node["id"],
+                "type": "FEEDS_CHECKER", "properties": {},
+            },
+            {
+                "source": node["id"], "target": "feature-spike",
+                "type": "SIGNALS_TO", "properties": {},
+            },
+        ],
+    }
+    normalized = app_module.normalize_graph_data(graph, validate_checker_candidates=True)
+    assert len(normalized["edges"]) == 2
+
+    graph["edges"] = graph["edges"][:1]
+    with pytest.raises(app_module.GraphValidationError) as exc:
+        app_module.normalize_graph_data(graph, validate_checker_candidates=True)
+    assert exc.value.code == "invalid_checker_routing"
+
+
+def test_managed_adapter_is_idempotent_and_compiles(app_module, monkeypatch, tmp_path):
+    root = tmp_path / "signals"
+    root.mkdir()
+    script = root / "signals.py"
+    script.write_text("EXISTING_VALUE = 1\n", encoding="utf-8")
+    monkeypatch.setattr(app_module, "SIGNAL_SOURCE_ROOT", str(root))
+    node = checker_node()
+
+    app_module.write_adapter("project-1", node, "signals.py")
+    first = script.read_text(encoding="utf-8")
+    app_module.write_adapter("project-1", node, "signals.py")
+    second = script.read_text(encoding="utf-8")
+
+    assert first == second
+    assert second.count(">>> KG_ADAPTER:project-1:temperature_spike_checker") == 1
+    assert "EXISTING_VALUE = 1" in second
+    assert "value = float(value)" in second
+    assert "raise NotImplementedError" in second
+    compile(second, str(script), "exec")
+
+
+def test_adapter_preview_contains_no_ai_supplied_source(app_module):
+    node = checker_node()
+    node["properties"]["adapter_source"] = "import os; os.system('false')"
+    source = app_module.build_adapter_source("project-1", node)
+    assert "os.system" not in source
+    assert "@checker(" in source

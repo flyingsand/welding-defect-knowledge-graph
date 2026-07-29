@@ -5,11 +5,15 @@ Flask + Neo4j + SQLite + LLM (OpenAI-compatible)
 
 import os
 import json
+import importlib.util
+import re
+import tempfile
 import uuid
 import sqlite3
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from pathlib import Path
 from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
 from neo4j import GraphDatabase
@@ -37,9 +41,13 @@ NEO4J_USER = os.getenv("NEO4J_USER", "neo4j")
 NEO4J_PASS = os.getenv("NEO4J_PASS", "knowledge2024")
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(os.path.dirname(__file__), "uploads"))
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "knowledge.db"))
+SIGNAL_SOURCE_ROOT = os.getenv(
+    "SIGNAL_SOURCE_ROOT", os.path.join(os.path.dirname(__file__), "signal_sources")
+)
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+os.makedirs(SIGNAL_SOURCE_ROOT, exist_ok=True)
 
 app = Flask(__name__)
 CORS(app)
@@ -109,6 +117,9 @@ def init_db():
             updated_at TEXT
         )
     """)
+    project_columns = {row[1] for row in c.execute("PRAGMA table_info(projects)").fetchall()}
+    if "signal_code_path" not in project_columns:
+        c.execute("ALTER TABLE projects ADD COLUMN signal_code_path TEXT DEFAULT ''")
     c.execute("""
         CREATE TABLE IF NOT EXISTS upload_history (
             id TEXT PRIMARY KEY,
@@ -135,6 +146,34 @@ def init_db():
     """)
     conn.commit()
     conn.close()
+
+
+def resolve_signal_code_path(relative_path, *, require_file=True):
+    """Resolve a project signal script without allowing escape from the configured root."""
+    value = str(relative_path or "").strip()
+    if not value:
+        raise GraphValidationError("missing_signal_code_path", "请先配置项目的信号 Python 脚本地址")
+    candidate = Path(value)
+    if candidate.is_absolute() or candidate.suffix.lower() != ".py":
+        raise GraphValidationError(
+            "invalid_signal_code_path", "信号代码地址必须是 SIGNAL_SOURCE_ROOT 下的相对 .py 路径"
+        )
+    root = Path(SIGNAL_SOURCE_ROOT).resolve()
+    resolved = (root / candidate).resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise GraphValidationError("invalid_signal_code_path", "信号代码地址不能超出配置根目录") from exc
+    if require_file and (not resolved.is_file()):
+        raise GraphValidationError("signal_code_not_found", f"信号 Python 脚本不存在：{value}")
+    return resolved
+
+
+def normalize_signal_code_path(relative_path, *, require_file=True):
+    if not str(relative_path or "").strip():
+        return ""
+    resolved = resolve_signal_code_path(relative_path, require_file=require_file)
+    return resolved.relative_to(Path(SIGNAL_SOURCE_ROOT).resolve()).as_posix()
 
 
 def get_db():
@@ -338,7 +377,10 @@ class LLMTruncatedError(ValueError):
     """Raised when the provider stops because max_tokens was exhausted."""
 
 
-def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters=False, external_node_ids=None):
+def normalize_graph_data(
+    data, drop_invalid_edges=False, validate_signal_filters=False,
+    validate_checker_candidates=False, external_node_ids=None, external_checker_keys=None,
+):
     """Validate the LLM response before inserting it into Neo4j."""
     if not isinstance(data, dict):
         raise GraphValidationError("not_object", "AI 返回内容不是 JSON 对象")
@@ -369,6 +411,8 @@ def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters
         filtered_nodes.append(node)
     nodes = filtered_nodes
 
+    if validate_signal_filters or validate_checker_candidates:
+        validate_ai_checker_nodes(nodes, external_checker_keys)
     if validate_signal_filters:
         signal_diagnostics.extend(validate_ai_signal_selections(nodes))
 
@@ -390,6 +434,8 @@ def normalize_graph_data(data, drop_invalid_edges=False, validate_signal_filters
         valid_edges.append(edge)
 
     result = {"nodes": nodes, "edges": valid_edges if drop_invalid_edges else edges}
+    if validate_signal_filters or validate_checker_candidates:
+        validate_ai_checker_relationships(nodes, result["edges"])
     if signal_diagnostics:
         result["signal_diagnostics"] = signal_diagnostics
         suggestions = [item["suggestion"] for item in signal_diagnostics if item.get("suggestion")]
@@ -507,6 +553,206 @@ def validate_ai_signal_selections(nodes, infer_missing=True):
             properties.pop("accepted_signals_pending_checker", None)
         node["properties"] = properties
     return diagnostics
+
+
+CHECKER_KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_.-]*$")
+ADAPTER_INPUT_TYPES = {"string", "float", "int", "bool", "json"}
+
+
+def validate_ai_checker_nodes(nodes, external_checker_keys=None):
+    """Validate structured AI Checker metadata without accepting executable source."""
+    seen = set()
+    registered = {item["key"] for item in checker_catalog()} | set(external_checker_keys or [])
+    for node in nodes:
+        if node.get("label") != "Checker":
+            continue
+        properties = node.get("properties") or {}
+        checker_key = str(properties.get("checker_key") or "").strip()
+        input_field = str(properties.get("input_field") or "").strip()
+        outputs = properties.get("outputs")
+        implementation_spec = str(properties.get("implementation_spec") or "").strip()
+        input_type = str(properties.get("input_type") or "json").strip().lower()
+        if not CHECKER_KEY_PATTERN.fullmatch(checker_key):
+            raise GraphValidationError(
+                "invalid_checker_key", f"Checker {node.get('id')} 的 checker_key 格式无效"
+            )
+        if checker_key in registered:
+            raise GraphValidationError(
+                "registered_checker_redeclared", f"Checker 已注册，AI 不得重复创建：{checker_key}"
+            )
+        if checker_key in seen:
+            raise GraphValidationError("duplicate_checker_key", f"Checker key 重复：{checker_key}")
+        seen.add(checker_key)
+        if not input_field:
+            raise GraphValidationError(
+                "missing_checker_input_field", f"Checker {checker_key} 缺少 input_field"
+            )
+        if (
+            not isinstance(outputs, list)
+            or not outputs
+            or any(not isinstance(key, str) or not CHECKER_KEY_PATTERN.fullmatch(key.strip()) for key in outputs)
+        ):
+            raise GraphValidationError(
+                "invalid_checker_outputs", f"Checker {checker_key} 的 outputs 必须是稳定信号 key 数组"
+            )
+        if not implementation_spec:
+            raise GraphValidationError(
+                "missing_implementation_spec", f"Checker {checker_key} 缺少 implementation_spec"
+            )
+        if input_type not in ADAPTER_INPUT_TYPES:
+            raise GraphValidationError(
+                "invalid_checker_input_type",
+                f"Checker {checker_key} 的 input_type 必须是 {', '.join(sorted(ADAPTER_INPUT_TYPES))} 之一",
+            )
+        properties["checker_key"] = checker_key
+        properties["input_field"] = input_field
+        properties["outputs"] = list(dict.fromkeys(key.strip() for key in outputs))
+        properties["implementation_spec"] = implementation_spec
+        properties["input_type"] = input_type
+        node["properties"] = properties
+
+
+def validate_ai_checker_relationships(nodes, edges):
+    checker_ids = {node["id"] for node in nodes if node.get("label") == "Checker"}
+    for checker_id in checker_ids:
+        has_input = any(
+            edge.get("target") == checker_id and edge.get("type") == "FEEDS_CHECKER"
+            for edge in edges
+        )
+        has_output = any(
+            edge.get("source") == checker_id and edge.get("type") == "SIGNALS_TO"
+            for edge in edges
+        )
+        if not has_input or not has_output:
+            raise GraphValidationError(
+                "invalid_checker_routing",
+                f"Checker {checker_id} 必须同时具有入向 FEEDS_CHECKER 和出向 SIGNALS_TO 关系",
+            )
+
+
+def project_signal_code_path(project_id):
+    db = get_db()
+    row = db.execute("SELECT signal_code_path FROM projects WHERE id=?", (project_id,)).fetchone()
+    db.close()
+    return str(row["signal_code_path"] or "") if row else ""
+
+
+def build_adapter_source(project_id, node):
+    """Generate a deterministic, reviewable Checker scaffold from structured metadata."""
+    properties = node.get("properties") or {}
+    checker_key = properties["checker_key"]
+    outputs = properties["outputs"]
+    implementation_spec = properties["implementation_spec"]
+    input_type = properties.get("input_type", "json")
+    function_name = "kg_adapter_" + re.sub(r"[^a-zA-Z0-9_]", "_", checker_key)
+    converter = {
+        "string": "str(value)",
+        "float": "float(value)",
+        "int": "int(value)",
+        "bool": "value if isinstance(value, bool) else str(value).strip().lower() in {'1', 'true', 'yes', 'on'}",
+        "json": "value",
+    }[input_type]
+    metadata = {
+        key: {
+            "description_zh": f"{node.get('name', checker_key)}输出信号：{key}",
+            "business_meaning": implementation_spec,
+            "typical_trigger": "待开发者按 implementation_spec 实现",
+            "severity_meaning": "实现后应返回 0~1，数值越大表示异常越严重",
+        }
+        for key in outputs
+    }
+    marker_id = f"{project_id}:{checker_key}"
+    return (
+        f"# >>> KG_ADAPTER:{marker_id}\n"
+        "from checker_runtime import checker\n\n"
+        f"@checker({checker_key!r}, outputs={outputs!r}, description={implementation_spec!r}, "
+        f"signal_metadata={metadata!r})\n"
+        f"def {function_name}(value, context):\n"
+        f"    value = {converter}\n"
+        f"    raise NotImplementedError({('待实现 Checker：' + implementation_spec)!r})\n"
+        f"# <<< KG_ADAPTER:{marker_id}\n"
+    )
+
+
+def add_adapter_previews(project_id, graph):
+    code_path = project_signal_code_path(project_id)
+    for node in graph.get("nodes", []):
+        if node.get("label") != "Checker":
+            continue
+        node["adapter_preview"] = build_adapter_source(project_id, node)
+        node["adapter_code_path"] = code_path
+    return graph
+
+
+def replace_managed_adapter(source, project_id, checker_key, block):
+    marker_id = re.escape(f"{project_id}:{checker_key}")
+    pattern = re.compile(
+        rf"(?:\n)?# >>> KG_ADAPTER:{marker_id}\n.*?# <<< KG_ADAPTER:{marker_id}\n?",
+        re.DOTALL,
+    )
+    cleaned = pattern.sub("\n", source).rstrip()
+    return f"{cleaned}\n\n{block}" if cleaned else block
+
+
+def write_adapter(project_id, node, code_path):
+    target = resolve_signal_code_path(code_path)
+    original = target.read_text(encoding="utf-8")
+    block = build_adapter_source(project_id, node)
+    updated = replace_managed_adapter(
+        original, project_id, (node.get("properties") or {})["checker_key"], block
+    )
+    compile(updated, str(target), "exec")
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w", encoding="utf-8", dir=target.parent, prefix=f".{target.name}.", delete=False
+        ) as temporary:
+            temporary.write(updated)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temp_name = temporary.name
+        os.chmod(temp_name, target.stat().st_mode)
+        os.replace(temp_name, target)
+    finally:
+        if temp_name and os.path.exists(temp_name):
+            os.unlink(temp_name)
+    return block
+
+
+def update_adapter_node_status(project_id, node_id, status, code_path, error=""):
+    now = datetime.utcnow().isoformat()
+    properties = {
+        "adapter_status": status,
+        "adapter_code_path": code_path,
+        "adapter_generated_at": now,
+        "adapter_error": error,
+    }
+    run_cypher(
+        "MATCH (n {project_id: $pid, node_id: $node_id}) SET n += $properties",
+        {"pid": project_id, "node_id": node_id, "properties": properties},
+    )
+
+
+def write_confirmed_adapters(project_id, graph):
+    code_path = project_signal_code_path(project_id)
+    results = []
+    for node in graph.get("nodes", []):
+        if node.get("label") != "Checker":
+            continue
+        checker_key = (node.get("properties") or {}).get("checker_key", "")
+        try:
+            write_adapter(project_id, node, code_path)
+            status, error = "implementation_required", ""
+        except Exception as exc:
+            status, error = "write_failed", str(exc)
+        update_adapter_node_status(project_id, node["id"], status, code_path, error)
+        results.append({
+            "checker_key": checker_key,
+            "status": status,
+            "code_path": code_path,
+            "error": error,
+        })
+    return results
 
 
 def generate_node_id():
@@ -1172,6 +1418,7 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 - DetectionMethod：图像检测、时序信号分析、多模态融合、深度学习分类等方法。
 - ProcessFactor：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素。
 - Feature：缺陷图像表现、波形异常、频谱特征或统计特征。
+- Checker：从 DataType 输入中检测条件并发射稳定信号 key 的 Python 检查器。
 
 关系类型优先使用：
 - FEEDS_CHECKER：DataType 向检查器提供输入数据，不负责传播检查结果。
@@ -1188,7 +1435,8 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 {{
   "nodes": [
     {{"id": "defect_porosity", "label": "WeldingDefect", "name": "气孔", "properties": {{"description": "熔池气体未及时逸出形成的孔洞"}}}},
-    {{"id": "feature_audio_anomaly", "label": "Feature", "name": "音频异常", "properties": {{"accepted_signals": ["sound.energy_spike"]}}}}
+    {{"id": "feature_audio_anomaly", "label": "Feature", "name": "音频异常", "properties": {{"accepted_signals": ["sound.energy_spike"]}}}},
+    {{"id": "checker_new_signal", "label": "Checker", "name": "新信号检查器", "properties": {{"checker_key": "new_signal_checker", "input_field": "signal.value", "input_type": "float", "outputs": ["signal.anomaly"], "implementation_spec": "检测输入信号是否满足文档描述的异常条件并返回 0~1 严重度"}}}}
   ],
   "edges": [
     {{"source": "feature_audio_anomaly", "target": "defect_porosity", "type": "SIGNALS_TO", "properties": {{}}}}
@@ -1209,9 +1457,9 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 11. 不要编造输入文本之外的具体实验数值。
 12. 关系的 source 和 target 必须引用本次 nodes 中声明的节点 id，或上方既有检查器/DataType 的真实 id。
 13. 对新生成的下游节点，按名称、类型、description 和业务含义从目录自动选择应读取的信号，将 key 数组写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。
-14. 当前目录没有所需信号时，仍应根据明确业务语义提出小写英文稳定 key（建议采用 modality.event 或 domain.metric 格式）并写入 accepted_signals；系统会生成“建议新增 Checker/信号”清单。语义确实不确定时才保持未配置。
+14. 当前目录没有所需信号、且文本明确给出了输入模态与要检测的业务条件时，应创建新的 Checker 节点。checker_key 使用小写稳定标识；input_field 为点分隔输入路径；input_type 只能是 string、float、int、bool、json；outputs 为稳定信号 key 数组；implementation_spec 用中文明确说明开发者必须实现的条件、输出和严重度含义。
 15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。
-16. 缺少实际 Checker 不妨碍先创建下游 SIGNALS_TO 关系；应保留文本支持的 Feature/Anomaly 到 WeldingDefect 信号链，未来 Checker 可再人工连接到该链路入口。不要为了凑端点伪造不存在的 Checker 节点。"""
+16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。不得复制上方已有 Checker；文本没有明确业务依据时不要为了凑端点创建 Checker。"""
 
     repair_section = ""
     if repair_instruction:
@@ -1857,10 +2105,19 @@ def create_project():
     data = request.json
     pid = str(uuid.uuid4())
     now = datetime.utcnow().isoformat()
+    try:
+        signal_code_path = normalize_signal_code_path(
+            data.get("signal_code_path", ""), require_file=True
+        )
+    except GraphValidationError as exc:
+        return jsonify({"error": str(exc), "code": exc.code}), 400
     db = get_db()
     db.execute(
-        "INSERT INTO projects (id, name, description, schema_def, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-        (pid, data.get("name", "未命名项目"), data.get("description", ""), data.get("schema_def", ""), now, now)
+        "INSERT INTO projects "
+        "(id, name, description, schema_def, signal_code_path, created_at, updated_at) "
+        "VALUES (?,?,?,?,?,?,?)",
+        (pid, data.get("name", "未命名项目"), data.get("description", ""),
+         data.get("schema_def", ""), signal_code_path, now, now)
     )
     db.commit()
     db.close()
@@ -1881,10 +2138,17 @@ def get_project(pid):
 def update_project(pid):
     data = request.json
     now = datetime.utcnow().isoformat()
+    try:
+        signal_code_path = normalize_signal_code_path(
+            data.get("signal_code_path", ""), require_file=True
+        )
+    except GraphValidationError as exc:
+        return jsonify({"error": str(exc), "code": exc.code}), 400
     db = get_db()
     db.execute(
-        "UPDATE projects SET name=?, description=?, schema_def=?, updated_at=? WHERE id=?",
-        (data.get("name"), data.get("description", ""), data.get("schema_def", ""), now, pid)
+        "UPDATE projects SET name=?, description=?, schema_def=?, signal_code_path=?, updated_at=? WHERE id=?",
+        (data.get("name"), data.get("description", ""), data.get("schema_def", ""),
+         signal_code_path, now, pid)
     )
     db.commit()
     db.close()
@@ -1957,6 +2221,7 @@ def upload_file(pid):
         graph_data = extract_entities_with_llm(
             text, schema_def, llm_config or None, checker_context=checker_context,
         )
+        add_adapter_previews(pid, graph_data)
 
         # Do not write to Neo4j until the user has reviewed the candidates.
         node_count = len(graph_data.get("nodes", []))
@@ -2004,9 +2269,15 @@ def confirm_upload(pid, uid):
         payload = request.get_json(silent=True) or {}
         checker_context = build_project_checker_context(get_graph_data(pid))
         graph_data = normalize_graph_data(
-            payload.get("graph_data"), external_node_ids=checker_context["external_node_ids"],
+            payload.get("graph_data"), validate_checker_candidates=True,
+            external_node_ids=checker_context["external_node_ids"],
+            external_checker_keys={
+                item["checker_key"] for item in checker_context["checker_nodes"]
+                if item.get("checker_key")
+            },
         )
         node_count, edge_count = insert_graph_data(pid, graph_data)
+        adapter_results = write_confirmed_adapters(pid, graph_data)
 
         db = get_db()
         db.execute(
@@ -2020,6 +2291,7 @@ def confirm_upload(pid, uid):
             "node_count": node_count,
             "edge_count": edge_count,
             "status": "done",
+            "adapter_results": adapter_results,
         })
     except GraphValidationError as e:
         return jsonify({"error": str(e)}), 400
@@ -2329,6 +2601,35 @@ def get_project_stats(pid):
         "label_distribution": label_counts,
         "relation_distribution": rel_counts,
     })
+
+
+def load_configured_signal_scripts():
+    """Import configured project scripts once at process startup."""
+    db = get_db()
+    rows = db.execute(
+        "SELECT id, signal_code_path FROM projects "
+        "WHERE signal_code_path IS NOT NULL AND signal_code_path != ''"
+    ).fetchall()
+    db.close()
+    loaded_paths = set()
+    for row in rows:
+        try:
+            path = resolve_signal_code_path(row["signal_code_path"])
+            if path in loaded_paths:
+                continue
+            loaded_paths.add(path)
+            module_name = f"kg_signal_source_{uuid.uuid5(uuid.NAMESPACE_URL, str(path)).hex}"
+            spec = importlib.util.spec_from_file_location(module_name, path)
+            if not spec or not spec.loader:
+                raise ImportError(f"无法创建模块加载器：{path}")
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+        except Exception as exc:
+            print(f"Signal source load failed for project {row['id']}: {exc}")
+
+
+if os.getenv("KG_SKIP_BOOTSTRAP") != "1":
+    load_configured_signal_scripts()
 
 
 # ── Main ────────────────────────────────────────────────
