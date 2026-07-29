@@ -103,6 +103,34 @@ def test_ai_checker_requires_typed_input_and_output_routing(app_module):
     assert exc.value.code == "invalid_checker_routing"
 
 
+def test_ai_checker_cannot_only_connect_to_defect_without_explicit_direct_output(app_module):
+    node = checker_node()
+    graph = {
+        "nodes": [
+            {"id": "data-temperature", "label": "DataType", "name": "温度", "properties": {}},
+            node,
+            {"id": "defect", "label": "WeldingDefect", "name": "烧穿", "properties": {}},
+        ],
+        "edges": [
+            {
+                "source": "data-temperature", "target": node["id"],
+                "type": "FEEDS_CHECKER", "properties": {},
+            },
+            {
+                "source": node["id"], "target": "defect",
+                "type": "SIGNALS_TO", "properties": {},
+            },
+        ],
+    }
+    with pytest.raises(app_module.GraphValidationError) as exc:
+        app_module.normalize_graph_data(graph, validate_checker_candidates=True)
+    assert exc.value.code == "checker_requires_intermediate_node"
+
+    node["properties"]["direct_defect_output"] = True
+    normalized = app_module.normalize_graph_data(graph, validate_checker_candidates=True)
+    assert normalized["edges"][1]["target"] == "defect"
+
+
 def test_managed_adapter_is_idempotent_and_compiles(app_module, monkeypatch, tmp_path):
     root = tmp_path / "signals"
     root.mkdir()

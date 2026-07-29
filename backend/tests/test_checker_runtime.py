@@ -20,6 +20,9 @@ def test_ai_prompts_include_complete_signal_catalog_and_routing_protocol(app_mod
     assert "不匹配信号不激活节点" in extraction_prompt
     assert "禁止通配符" in extraction_prompt
     assert "SIGNALS_TO" in extraction_prompt
+    assert "Checker -> ProcessFactor/Feature/Anomaly -> WeldingDefect" in extraction_prompt
+    assert "信号表达工艺状态时，必须优先连接 ProcessFactor" in extraction_prompt
+    assert '"target": "factor_voltage_high"' in extraction_prompt
 
 
 def test_ai_semantics_select_exact_voltage_direction(app_module):
@@ -34,6 +37,41 @@ def test_ai_semantics_select_exact_voltage_direction(app_module):
     assert "voltage.high" not in nodes["low"]["properties"]["accepted_signals"]
     assert nodes["high"]["properties"]["accepted_signals"] == ["voltage.high"]
     assert "voltage.low" not in nodes["high"]["properties"]["accepted_signals"]
+
+
+def test_process_factor_can_receive_and_propagate_checker_signals(app_module):
+    graph = app_module.load_graph_json(
+        '{"nodes": ['
+        '{"id":"factor","label":"ProcessFactor","name":"焊接电压过高","properties":{}},'
+        '{"id":"defect","label":"WeldingDefect","name":"烧穿","properties":{}}'
+        '], "edges": ['
+        '{"source":"factor","target":"defect","type":"SIGNALS_TO","properties":{}}]}'
+    )
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert nodes["factor"]["properties"]["accepted_signals"] == ["voltage.high"]
+    assert graph["edges"][0]["source"] == "factor"
+
+
+def test_runtime_routes_checker_signal_through_process_factor():
+    graph = {
+        "nodes": [
+            {"id": "checker", "label": "Checker", "name": "电压检查器",
+             "properties": {"checker_key": "voltage_range", "input_field": "voltage.value"}},
+            {"id": "factor", "label": "ProcessFactor", "name": "焊接电压过高",
+             "properties": {"accepted_signals": ["voltage.high"]}},
+            {"id": "defect", "label": "WeldingDefect", "name": "烧穿",
+             "properties": {"accepted_signals": ["voltage.high"], "alarm_threshold": 1}},
+        ],
+        "edges": [
+            {"source": "checker", "target": "factor", "type": "SIGNALS_TO", "properties": {}},
+            {"source": "factor", "target": "defect", "type": "SIGNALS_TO", "properties": {}},
+        ],
+    }
+    result = SignalRuntime().execute("factor-route", {"voltage": {"value": 32}}, graph)
+    assert {"checker", "factor", "defect"} <= {item["id"] for item in result["active_nodes"]}
+    assert {(item["source"], item["target"]) for item in result["active_edges"]} == {
+        ("checker", "factor"), ("factor", "defect"),
+    }
 
 
 def test_unknown_ai_signal_is_diagnosed_without_dropping_batch(app_module):

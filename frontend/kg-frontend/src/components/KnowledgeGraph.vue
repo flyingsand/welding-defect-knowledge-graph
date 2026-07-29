@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, watch, onMounted, onUnmounted, nextTick, computed } from 'vue'
 import * as echarts from 'echarts'
 import type { EChartsOption } from 'echarts'
 
@@ -36,6 +36,10 @@ const emit = defineEmits(['nodeClick', 'edgeClick'])
 const chartRef = ref<HTMLDivElement>()
 let chart: echarts.ECharts | null = null
 let renderTimer: number | null = null
+const hiddenCategories = new Set<string>()
+const hoveredCategory = ref<string | null>(null)
+const legendVersion = ref(0)
+const graphCategories = computed(() => [...new Set(props.nodes.map((node) => node.label))])
 
 // Color palette for different labels
 const COLORS: Record<string, string> = {}
@@ -55,8 +59,52 @@ function getColor(label: string): string {
   return color
 }
 
+function visibleGraphNodes() {
+  return props.nodes.filter((node) => !hiddenCategories.has(node.label))
+}
+
+function isCategoryHidden(category: string) {
+  void legendVersion.value
+  return hiddenCategories.has(category)
+}
+
+function setHoveredCategory(category: string) {
+  if (hiddenCategories.has(category) || hoveredCategory.value === category) return
+  hoveredCategory.value = category
+  renderChart()
+}
+
+function clearHoveredCategory(category: string) {
+  if (hoveredCategory.value !== category) return
+  hoveredCategory.value = null
+  renderChart()
+}
+
+function handleCategoryMouseOut(event: MouseEvent, category: string) {
+  const current = event.currentTarget as HTMLElement
+  if (event.relatedTarget instanceof Node && current.contains(event.relatedTarget)) return
+  clearHoveredCategory(category)
+}
+
+function toggleCategory(category: string) {
+  if (hiddenCategories.has(category)) {
+    hiddenCategories.delete(category)
+  } else {
+    hiddenCategories.add(category)
+    if (hoveredCategory.value === category) hoveredCategory.value = null
+  }
+  legendVersion.value += 1
+  renderChart()
+}
+
 function buildOption(): EChartsOption {
   const categories = [...new Set(props.nodes.map((n) => n.label))]
+  const visibleNodes = visibleGraphNodes()
+  const visibleNodeIds = new Set(visibleNodes.map((node) => node.id))
+  const visibleNodeLabels = new Map(visibleNodes.map((node) => [node.id, node.label]))
+  const visibleEdges = props.edges.filter(
+    (edge) => visibleNodeIds.has(edge.source) && visibleNodeIds.has(edge.target)
+  )
   const hasRuntime = Boolean(props.runtimeState)
   const activeNodes = new Map((props.runtimeState?.active_nodes || []).map((item) => [item.id, item.severity]))
   const alarmed = new Map((props.runtimeState?.defects || []).filter((item) => item.alarmed).map((item) => [item.id, item]))
@@ -65,23 +113,25 @@ function buildOption(): EChartsOption {
 
   const laneOrder = ['DataType', 'Checker', 'DetectionMethod', 'Anomaly', 'Feature', 'WeldingDefect']
   const laneByLabel = new Map<string, number>()
-  for (const label of categories) {
+  for (const label of categories.filter((category) => !hiddenCategories.has(category))) {
     const preferred = laneOrder.indexOf(label)
     laneByLabel.set(label, preferred >= 0 ? preferred : laneByLabel.size)
   }
   const activeLanes = [...new Set([...laneByLabel.values()])].sort((a, b) => a - b)
   const compactLane = new Map(activeLanes.map((lane, index) => [lane, index]))
   const nodesByLabel = new Map<string, GraphNode[]>()
-  for (const node of props.nodes) {
+  for (const node of visibleNodes) {
     const group = nodesByLabel.get(node.label) || []
     group.push(node)
     nodesByLabel.set(node.label, group)
   }
 
-  const nodes = props.nodes.map((n) => {
+  const nodes = visibleNodes.map((n) => {
     const severity = activeNodes.get(n.id)
     const alarm = alarmed.get(n.id)
-    const degreeSize = Math.max(30, Math.min(60, 30 + (props.edges.filter(
+    const categoryHighlighted = hoveredCategory.value === n.label
+    const categoryDimmed = Boolean(hoveredCategory.value) && !categoryHighlighted
+    const degreeSize = Math.max(30, Math.min(60, 30 + (visibleEdges.filter(
       (e) => e.source === n.id || e.target === n.id
     ).length) * 5))
     const lane = compactLane.get(laneByLabel.get(n.label) || 0) || 0
@@ -97,17 +147,22 @@ function buildOption(): EChartsOption {
     name: n.id,
     displayName: n.name,
     category: categories.indexOf(n.label),
-    symbolSize: alarm ? 72 : degreeSize + (severity ? severity * 14 : 0),
+    symbolSize: (alarm ? 72 : degreeSize + (severity ? severity * 14 : 0))
+      + (categoryHighlighted ? 8 : 0),
     label: {
       show: true,
       formatter: (params: any) => params.data.displayName || params.data.name,
     },
     itemStyle: {
       color: alarm ? '#f04444' : getColor(n.label),
-      opacity: hasRuntime && severity === undefined && !alarm ? (filtered.has(n.id) ? 0.34 : 0.16) : 1,
-      borderColor: alarm ? '#7f1d1d' : severity !== undefined ? '#fff' : undefined,
-      borderWidth: alarm ? 5 : severity !== undefined ? 2 : 0,
-      shadowBlur: alarm ? 28 : severity !== undefined ? 12 : 0,
+      opacity: categoryDimmed
+        ? 0.12
+        : hasRuntime && severity === undefined && !alarm
+          ? (filtered.has(n.id) ? 0.34 : 0.16)
+          : 1,
+      borderColor: alarm ? '#7f1d1d' : categoryHighlighted || severity !== undefined ? '#fff' : undefined,
+      borderWidth: alarm ? 5 : categoryHighlighted ? 4 : severity !== undefined ? 2 : 0,
+      shadowBlur: alarm ? 28 : categoryHighlighted ? 18 : severity !== undefined ? 12 : 0,
       shadowColor: alarm ? '#ef4444' : '#60a5fa',
     },
     value: n.label,
@@ -116,8 +171,12 @@ function buildOption(): EChartsOption {
     ...stablePosition,
   })})
 
-  const edges = props.edges.map((e) => {
+  const edges = visibleEdges.map((e) => {
     const active = activeEdges.get(`${e.source}->${e.target}`)
+    const touchesHoveredCategory = Boolean(hoveredCategory.value) && (
+      visibleNodeLabels.get(e.source) === hoveredCategory.value
+      || visibleNodeLabels.get(e.target) === hoveredCategory.value
+    )
     return ({
     source: e.source,
     target: e.target,
@@ -131,7 +190,9 @@ function buildOption(): EChartsOption {
     },
     lineStyle: {
       color: active ? '#f59e0b' : '#aaa',
-      opacity: hasRuntime ? (active ? 1 : 0.1) : 0.6,
+      opacity: hoveredCategory.value
+        ? (touchesHoveredCategory ? 0.7 : 0.04)
+        : hasRuntime ? (active ? 1 : 0.1) : 0.6,
       width: active ? 2 + active.severity * 4 : 2,
       curveness: 0.2,
     },
@@ -153,16 +214,6 @@ function buildOption(): EChartsOption {
         }
         return params.data.label?.formatter || ''
       },
-    },
-    legend: {
-      data: categories.map((c) => ({
-        name: c,
-        icon: 'circle',
-      })),
-      orient: 'vertical',
-      left: 10,
-      top: 20,
-      textStyle: { fontSize: 13 },
     },
     animationDuration: 1500,
     animationDurationUpdate: props.stableLayout ? 250 : 800,
@@ -222,16 +273,28 @@ function renderChart() {
     chart = echarts.init(chartRef.value)
     chart.on('click', (params: any) => {
       if (params.dataType === 'node') {
+        const sourceNode = props.nodes.find((node) => node.id === params.data.id)
+        if (!sourceNode || hiddenCategories.has(sourceNode.label)) return
         emit('nodeClick', {
-          ...params.data,
-          name: params.data.displayName || params.data.name,
+          id: sourceNode.id,
+          name: sourceNode.name,
+          label: sourceNode.label,
+          value: sourceNode.label,
+          properties: sourceNode.properties || {},
         })
       } else if (params.dataType === 'edge') {
+        const edgeType = params.data.type || params.data.label?.formatter
+        const sourceEdge = props.edges.find((edge) =>
+          edge.source === params.data.source
+          && edge.target === params.data.target
+          && edge.type === edgeType
+        )
+        if (!sourceEdge) return
         emit('edgeClick', {
-          source: params.data.source,
-          target: params.data.target,
-          type: params.data.type || params.data.label?.formatter,
-          properties: params.data.properties || {},
+          source: sourceEdge.source,
+          target: sourceEdge.target,
+          type: sourceEdge.type,
+          properties: sourceEdge.properties || {},
         })
       }
     })
@@ -260,6 +323,18 @@ function handleResize() {
 watch(
   () => [props.nodes, props.edges, props.runtimeState],
   () => {
+    const currentCategories = new Set(props.nodes.map((node) => node.label))
+    let legendChanged = false
+    for (const category of hiddenCategories) {
+      if (!currentCategories.has(category)) {
+        hiddenCategories.delete(category)
+        legendChanged = true
+      }
+    }
+    if (hoveredCategory.value && !currentCategories.has(hoveredCategory.value)) {
+      hoveredCategory.value = null
+    }
+    if (legendChanged) legendVersion.value += 1
     nextTick(renderChart)
   },
   { deep: true }
@@ -280,13 +355,97 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="chartRef" class="graph-container"></div>
+  <div class="graph-wrapper">
+    <div class="graph-legend" aria-label="节点类别">
+      <button
+        v-for="category in graphCategories"
+        :key="category"
+        type="button"
+        class="legend-item"
+        :class="{
+          'is-hidden': isCategoryHidden(category),
+          'is-hovered': hoveredCategory === category,
+        }"
+        :aria-pressed="!isCategoryHidden(category)"
+        @mouseenter="setHoveredCategory(category)"
+        @mouseleave="clearHoveredCategory(category)"
+        @mouseover="setHoveredCategory(category)"
+        @mouseout="handleCategoryMouseOut($event, category)"
+        @pointerenter="setHoveredCategory(category)"
+        @pointerleave="clearHoveredCategory(category)"
+        @focus="setHoveredCategory(category)"
+        @blur="clearHoveredCategory(category)"
+        @click="toggleCategory(category)"
+      >
+        <span class="legend-dot" :style="{ backgroundColor: getColor(category) }"></span>
+        <span>{{ category }}</span>
+      </button>
+    </div>
+    <div ref="chartRef" class="graph-container"></div>
+  </div>
 </template>
 
 <style scoped>
+.graph-wrapper {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  min-height: 500px;
+}
+
 .graph-container {
   width: 100%;
   height: 100%;
   min-height: 500px;
+}
+
+.graph-legend {
+  position: absolute;
+  top: 18px;
+  left: 12px;
+  z-index: 4;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.legend-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: #303133;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.legend-item:focus-visible {
+  outline: 2px solid #409eff;
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.legend-item.is-hidden {
+  color: #bfc3ca;
+}
+
+.legend-item.is-hovered {
+  font-weight: 700;
+}
+
+.legend-item.is-hidden .legend-dot {
+  background-color: #d6d8dc !important;
+}
+
+.legend-dot {
+  width: 14px;
+  height: 14px;
+  flex: 0 0 14px;
+  border-radius: 50%;
 }
 </style>

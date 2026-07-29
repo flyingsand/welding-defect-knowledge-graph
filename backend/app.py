@@ -539,7 +539,7 @@ SUGGESTED_SIGNAL_TERMS = {
 
 def infer_accepted_signals(node):
     """Conservatively map an AI-created node's explicit semantics to stable keys."""
-    if node.get("label") not in {"Feature", "Anomaly", "WeldingDefect", "Entity"}:
+    if node.get("label") not in {"ProcessFactor", "Feature", "Anomaly", "WeldingDefect", "Entity"}:
         return []
     properties = node.get("properties") or {}
     text = " ".join(str(value) for value in (
@@ -551,7 +551,7 @@ def infer_accepted_signals(node):
 
 def infer_suggested_signals(node):
     """Propose stable future keys without pretending a Checker exists today."""
-    if node.get("label") not in {"Feature", "Anomaly", "WeldingDefect", "Entity"}:
+    if node.get("label") not in {"ProcessFactor", "Feature", "Anomaly", "WeldingDefect", "Entity"}:
         return []
     properties = node.get("properties") or {}
     text = " ".join(str(value) for value in (
@@ -576,7 +576,7 @@ def validate_ai_signal_selections(nodes, infer_missing=True):
             if inferred:
                 properties["accepted_signals"] = inferred
                 properties["accepted_signals_reason"] = "根据节点名称/描述中的明确业务语义与信号目录精确匹配"
-            elif node.get("label") in {"Feature", "Anomaly", "WeldingDefect", "Entity"}:
+            elif node.get("label") in {"ProcessFactor", "Feature", "Anomaly", "WeldingDefect", "Entity"}:
                 suggested = infer_suggested_signals(node)
                 if suggested:
                     properties["accepted_signals"] = suggested
@@ -680,6 +680,7 @@ def validate_ai_checker_nodes(nodes, external_checker_keys=None):
 
 def validate_ai_checker_relationships(nodes, edges):
     checker_ids = {node["id"] for node in nodes if node.get("label") == "Checker"}
+    node_by_id = {node["id"]: node for node in nodes}
     for checker_id in checker_ids:
         has_input = any(
             edge.get("target") == checker_id and edge.get("type") == "FEEDS_CHECKER"
@@ -693,6 +694,25 @@ def validate_ai_checker_relationships(nodes, edges):
             raise GraphValidationError(
                 "invalid_checker_routing",
                 f"Checker {checker_id} 必须同时具有入向 FEEDS_CHECKER 和出向 SIGNALS_TO 关系",
+            )
+        outgoing_targets = [
+            node_by_id.get(edge.get("target"))
+            for edge in edges
+            if edge.get("source") == checker_id and edge.get("type") == "SIGNALS_TO"
+        ]
+        known_targets = [target for target in outgoing_targets if target]
+        direct_output = bool(
+            (node_by_id[checker_id].get("properties") or {}).get("direct_defect_output")
+        )
+        if (
+            known_targets
+            and all(target.get("label") == "WeldingDefect" for target in known_targets)
+            and not direct_output
+        ):
+            raise GraphValidationError(
+                "checker_requires_intermediate_node",
+                f"Checker {checker_id} 不能只直连 WeldingDefect；"
+                "请先连接 ProcessFactor、Feature 或 Anomaly。"
             )
 
 
@@ -1453,7 +1473,9 @@ def build_checker_context_prompt(checker_context):
 - edges 可以直接引用上述 DataType 的真实 id，它们无需出现在本次输出的 nodes 数组中。
 - 只有输入文本明确包含词表之外的新数据模态时，才允许创建新的 DataType 节点，并应在 properties.modality 中写明稳定的英文模态名。
 - 新节点语义与某检查器 outputs 匹配时，使用其真实 id 作为 edge.source，新节点 id 作为 target，关系 type 必须是 SIGNALS_TO。
-- 数据进入检查器必须使用 DataType -[FEEDS_CHECKER]-> Checker；检查器输出及后续 Feature、Anomaly、WeldingDefect 之间的运行时传播必须使用 SIGNALS_TO。
+- 数据进入检查器必须使用 DataType -[FEEDS_CHECKER]-> Checker；检查器输出及后续 ProcessFactor、Feature、Anomaly、WeldingDefect 之间的运行时传播必须使用 SIGNALS_TO。
+- 当信号表达电流、电压、速度、保护气体、表面状态等工艺状态时，优先生成或复用 ProcessFactor，并形成 Checker -[SIGNALS_TO]-> ProcessFactor -[SIGNALS_TO]-> Feature/Anomaly/WeldingDefect 的分层链路。
+- Checker 默认不得只连接最终 WeldingDefect。只有文本明确说明 Checker 直接输出缺陷分类结果时，才允许直连缺陷，并在 Checker properties.direct_defect_output 中写 true。
 - 只要关系表达检测结果、异常、特征或风险的传递，就必须使用 SIGNALS_TO，禁止用 HAS_FEATURE 或 CAN_DETECT 替代信号链路。
 - HAS_FEATURE 仅限完全不参与运行时传播的静态归属知识；能表达为信号链时不要生成 HAS_FEATURE。
 - edges 可引用上述检查器真实 id，它们无需出现在本次输出的 nodes 数组中。
@@ -1482,13 +1504,13 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 - Sample：一次焊接样本或实验样本。
 - DataType：统一表示图片、电压、电流、声音及其他数据模态；禁止使用 ImageData、VoltageSignal、CurrentSignal、SoundSignal 等专用类别。
 - DetectionMethod：图像检测、时序信号分析、多模态融合、深度学习分类等方法。
-- ProcessFactor：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素。
+- ProcessFactor：焊接电流、电压、速度、材料、保护气体、表面状态等工艺因素或其异常状态；可通过 accepted_signals 接收 Checker 信号并继续向缺陷传播。
 - Feature：缺陷图像表现、波形异常、频谱特征或统计特征。
 - Checker：从 DataType 输入中检测条件并发射稳定信号 key 的 Python 检查器。
 
 关系类型优先使用：
 - FEEDS_CHECKER：DataType 向检查器提供输入数据，不负责传播检查结果。
-- SIGNALS_TO：检查器输出或已激活节点向下游 Feature、Anomaly、WeldingDefect 传播信号；运行时关系默认优先使用。
+- SIGNALS_TO：检查器输出或已激活节点向下游 ProcessFactor、Feature、Anomaly、WeldingDefect 传播信号；运行时关系默认优先使用。
 - BELONGS_TO：样本属于某类缺陷。
 - HAS_IMAGE：样本包含图片数据。
 - HAS_SIGNAL：样本包含波形数据。
@@ -1500,12 +1522,15 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 输出 JSON 格式：
 {{
   "nodes": [
-    {{"id": "defect_porosity", "label": "WeldingDefect", "name": "气孔", "properties": {{"description": "熔池气体未及时逸出形成的孔洞"}}}},
-    {{"id": "feature_audio_anomaly", "label": "Feature", "name": "音频异常", "properties": {{"accepted_signals": ["sound.energy_spike"]}}}},
-    {{"id": "checker_new_signal", "label": "Checker", "name": "新信号检查器", "properties": {{"checker_key": "new_signal_checker", "input_field": "signal.value", "input_type": "float", "outputs": ["signal.anomaly"], "implementation_spec": "检测输入信号是否满足文档描述的异常条件并返回 0~1 严重度"}}}}
+    {{"id": "data_voltage", "label": "DataType", "name": "电压数据", "properties": {{"modality": "voltage"}}}},
+    {{"id": "checker_voltage_high", "label": "Checker", "name": "高电压检查器", "properties": {{"checker_key": "voltage_high_checker", "input_field": "voltage.value", "input_type": "float", "outputs": ["voltage.high"], "implementation_spec": "检测焊接电压是否高于文档规定阈值并返回 0~1 严重度"}}}},
+    {{"id": "factor_voltage_high", "label": "ProcessFactor", "name": "焊接电压过高", "properties": {{"accepted_signals": ["voltage.high"], "accepted_signals_reason": "该工艺因素表达高电压状态"}}}},
+    {{"id": "defect_burnthrough", "label": "WeldingDefect", "name": "烧穿", "properties": {{"accepted_signals": ["voltage.high"]}}}}
   ],
   "edges": [
-    {{"source": "feature_audio_anomaly", "target": "defect_porosity", "type": "SIGNALS_TO", "properties": {{}}}}
+    {{"source": "data_voltage", "target": "checker_voltage_high", "type": "FEEDS_CHECKER", "properties": {{}}}},
+    {{"source": "checker_voltage_high", "target": "factor_voltage_high", "type": "SIGNALS_TO", "properties": {{}}}},
+    {{"source": "factor_voltage_high", "target": "defect_burnthrough", "type": "SIGNALS_TO", "properties": {{}}}}
   ]
 }}
 
@@ -1522,10 +1547,12 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 10. Feature 是重要实体类型，图像表现、波形异常、频谱特征、统计指标、异常分数、AUC、阈值规则等都应优先作为 Feature 节点。
 11. 不要编造输入文本之外的具体实验数值。
 12. 关系的 source 和 target 必须引用本次 nodes 中声明的节点 id，或上方既有检查器/DataType 的真实 id。
-13. 对新生成的下游节点，按名称、类型、description 和业务含义从目录自动选择应读取的信号，将 key 数组写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。
+13. 对新生成的 ProcessFactor、Feature、Anomaly、WeldingDefect 下游节点，按名称、类型、description 和业务含义从目录自动选择应读取的信号，将 key 数组写入 properties.accepted_signals，并在 accepted_signals_reason 说明依据。
 14. 当前目录没有所需信号、且文本明确给出了输入模态与要检测的业务条件时，应创建新的 Checker 节点。checker_key 使用小写稳定标识；input_field 为点分隔输入路径；input_type 只能是 string、float、int、bool、json；outputs 为稳定信号 key 数组；implementation_spec 用中文明确说明开发者必须实现的条件、输出和严重度含义。
 15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。
-16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。不得复制上方已有 Checker；文本没有明确业务依据时不要为了凑端点创建 Checker。"""
+16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。信号表达工艺状态时，必须优先连接 ProcessFactor，再由 ProcessFactor 连接 Feature、Anomaly 或 WeldingDefect。
+17. 新 Checker 默认不能只有 Checker -[SIGNALS_TO]-> WeldingDefect 的直连关系；应建立 Checker -> ProcessFactor/Feature/Anomaly -> WeldingDefect 的分层链路。只有文本明确表示 Checker 直接输出缺陷分类时，才可设置 properties.direct_defect_output=true 后直连缺陷。
+18. 不得复制上方已有 Checker；文本没有明确业务依据时不要为了凑端点创建 Checker。"""
 
     repair_section = ""
     if repair_instruction:
