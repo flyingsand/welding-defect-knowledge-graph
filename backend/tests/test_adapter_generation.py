@@ -34,6 +34,20 @@ def test_signal_path_stays_inside_configured_root(app_module, monkeypatch, tmp_p
         app_module.normalize_signal_code_path("missing.py")
 
 
+def test_project_gets_an_independent_default_checker_script(app_module, monkeypatch, tmp_path):
+    root = tmp_path / "signals"
+    monkeypatch.setattr(app_module, "SIGNAL_SOURCE_ROOT", str(root))
+
+    first = app_module.ensure_default_signal_script("project-1")
+    second = app_module.ensure_default_signal_script("project-2")
+
+    assert first == "projects/project-1/checkers.py"
+    assert second == "projects/project-2/checkers.py"
+    assert first != second
+    assert (root / first).is_file()
+    assert "Project Checker adapters" in (root / first).read_text(encoding="utf-8")
+
+
 def test_ai_checker_metadata_is_structured_and_unique(app_module):
     node = checker_node()
     app_module.validate_ai_checker_nodes([node])

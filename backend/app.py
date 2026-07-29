@@ -104,6 +104,24 @@ def validate_editable_properties(properties, protected_keys):
 
 
 # ── SQLite Setup ────────────────────────────────────────
+def default_signal_code_path(project_id):
+    safe_project_id = re.sub(r"[^a-zA-Z0-9_-]", "_", str(project_id))
+    return f"projects/{safe_project_id}/checkers.py"
+
+
+def ensure_default_signal_script(project_id):
+    """Create the per-project Checker module used when no custom path is configured."""
+    relative_path = default_signal_code_path(project_id)
+    target = Path(SIGNAL_SOURCE_ROOT) / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        target.write_text(
+            '"""Project Checker adapters managed by the knowledge graph application."""\n',
+            encoding="utf-8",
+        )
+    return relative_path
+
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
@@ -120,6 +138,15 @@ def init_db():
     project_columns = {row[1] for row in c.execute("PRAGMA table_info(projects)").fetchall()}
     if "signal_code_path" not in project_columns:
         c.execute("ALTER TABLE projects ADD COLUMN signal_code_path TEXT DEFAULT ''")
+    for project_id, signal_code_path in c.execute(
+        "SELECT id, signal_code_path FROM projects"
+    ).fetchall():
+        if not str(signal_code_path or "").strip():
+            default_path = ensure_default_signal_script(project_id)
+            c.execute(
+                "UPDATE projects SET signal_code_path=? WHERE id=?",
+                (default_path, project_id),
+            )
     c.execute("""
         CREATE TABLE IF NOT EXISTS upload_history (
             id TEXT PRIMARY KEY,
@@ -176,6 +203,13 @@ def normalize_signal_code_path(relative_path, *, require_file=True):
     return resolved.relative_to(Path(SIGNAL_SOURCE_ROOT).resolve()).as_posix()
 
 
+def project_signal_path_or_default(project_id, requested_path):
+    value = str(requested_path or "").strip()
+    if not value:
+        return ensure_default_signal_script(project_id)
+    return normalize_signal_code_path(value, require_file=True)
+
+
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -185,27 +219,33 @@ def get_db():
 def ensure_demo_project():
     """Create or refresh the built-in welding demo project metadata."""
     now = datetime.utcnow().isoformat()
+    signal_code_path = ensure_default_signal_script(DEMO_PROJECT_ID)
     db = get_db()
     row = db.execute("SELECT id FROM projects WHERE id=?", (DEMO_PROJECT_ID,)).fetchone()
     if row:
         db.execute(
-            "UPDATE projects SET name=?, description=?, schema_def=?, updated_at=? WHERE id=?",
+            "UPDATE projects SET name=?, description=?, schema_def=?, "
+            "signal_code_path=COALESCE(NULLIF(signal_code_path, ''), ?), updated_at=? WHERE id=?",
             (
                 DEMO_PROJECT_NAME,
                 "内置离线示例：焊接缺陷、样本、图片、200ms 电压/电流/声音波形、工艺因素和检测方法。",
                 WELDING_SCHEMA_DEF,
+                signal_code_path,
                 now,
                 DEMO_PROJECT_ID,
             ),
         )
     else:
         db.execute(
-            "INSERT INTO projects (id, name, description, schema_def, created_at, updated_at) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO projects "
+            "(id, name, description, schema_def, signal_code_path, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
             (
                 DEMO_PROJECT_ID,
                 DEMO_PROJECT_NAME,
                 "内置离线示例：焊接缺陷、样本、图片、200ms 电压/电流/声音波形、工艺因素和检测方法。",
                 WELDING_SCHEMA_DEF,
+                signal_code_path,
                 now,
                 now,
             ),
@@ -217,15 +257,25 @@ def ensure_demo_project():
 
 def ensure_interactive_demo_project():
     now = datetime.utcnow().isoformat()
+    signal_code_path = ensure_default_signal_script(INTERACTIVE_DEMO_PROJECT_ID)
     db = get_db()
     description = "检查器输出多类型异常信号，节点按属性过滤、传播并聚合告警。"
     row = db.execute("SELECT id FROM projects WHERE id=?", (INTERACTIVE_DEMO_PROJECT_ID,)).fetchone()
     if row:
-        db.execute("UPDATE projects SET name=?, description=?, updated_at=? WHERE id=?",
-                   (INTERACTIVE_DEMO_PROJECT_NAME, description, now, INTERACTIVE_DEMO_PROJECT_ID))
+        db.execute(
+            "UPDATE projects SET name=?, description=?, "
+            "signal_code_path=COALESCE(NULLIF(signal_code_path, ''), ?), updated_at=? WHERE id=?",
+            (INTERACTIVE_DEMO_PROJECT_NAME, description, signal_code_path, now,
+             INTERACTIVE_DEMO_PROJECT_ID),
+        )
     else:
-        db.execute("INSERT INTO projects (id, name, description, schema_def, created_at, updated_at) VALUES (?,?,?,?,?,?)",
-                   (INTERACTIVE_DEMO_PROJECT_ID, INTERACTIVE_DEMO_PROJECT_NAME, description, "", now, now))
+        db.execute(
+            "INSERT INTO projects "
+            "(id, name, description, schema_def, signal_code_path, created_at, updated_at) "
+            "VALUES (?,?,?,?,?,?,?)",
+            (INTERACTIVE_DEMO_PROJECT_ID, INTERACTIVE_DEMO_PROJECT_NAME, description, "",
+             signal_code_path, now, now),
+        )
     db.commit()
     db.close()
     return INTERACTIVE_DEMO_PROJECT_ID
@@ -2106,9 +2156,7 @@ def create_project():
     pid = str(uuid.uuid4())
     now = datetime.utcnow().isoformat()
     try:
-        signal_code_path = normalize_signal_code_path(
-            data.get("signal_code_path", ""), require_file=True
-        )
+        signal_code_path = project_signal_path_or_default(pid, data.get("signal_code_path", ""))
     except GraphValidationError as exc:
         return jsonify({"error": str(exc), "code": exc.code}), 400
     db = get_db()
@@ -2139,8 +2187,8 @@ def update_project(pid):
     data = request.json
     now = datetime.utcnow().isoformat()
     try:
-        signal_code_path = normalize_signal_code_path(
-            data.get("signal_code_path", ""), require_file=True
+        signal_code_path = project_signal_path_or_default(
+            pid, data.get("signal_code_path", "")
         )
     except GraphValidationError as exc:
         return jsonify({"error": str(exc), "code": exc.code}), 400
@@ -2152,7 +2200,7 @@ def update_project(pid):
     )
     db.commit()
     db.close()
-    return jsonify({"status": "updated"})
+    return jsonify({"status": "updated", "signal_code_path": signal_code_path})
 
 
 @app.route("/api/projects/<pid>", methods=["DELETE"])

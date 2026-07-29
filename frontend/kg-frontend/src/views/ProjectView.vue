@@ -393,13 +393,14 @@ async function handleSaveSchema() {
 async function saveSignalCodePath() {
   signalPathSaving.value = true
   try {
-    await updateProject(projectId.value, {
+    const res = await updateProject(projectId.value, {
       name: project.value.name,
       description: project.value.description,
       schema_def: project.value.schema_def || '',
       signal_code_path: signalCodePath.value.trim(),
     })
-    project.value.signal_code_path = signalCodePath.value.trim()
+    signalCodePath.value = res.data.signal_code_path
+    project.value.signal_code_path = res.data.signal_code_path
     ElMessage.success('信号 Python 脚本地址已保存')
   } catch (e: any) {
     ElMessage.error('保存代码地址失败：' + (e.response?.data?.error || e.message))
