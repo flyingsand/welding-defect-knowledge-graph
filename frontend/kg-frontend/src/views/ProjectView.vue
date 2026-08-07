@@ -123,7 +123,14 @@ let checkerFlowTimer: number | null = null
 const uploadSchemaDef = ref('')
 const llmApiKey = ref(localStorage.getItem('welding_kg_llm_api_key') || '')
 const llmBaseUrl = ref(localStorage.getItem('welding_kg_llm_base_url') || 'https://api.deepseek.com')
-const llmModel = ref(localStorage.getItem('welding_kg_llm_model') || 'deepseek-chat')
+const storedLlmModel = localStorage.getItem('welding_kg_llm_model')
+const initialLlmModel = !storedLlmModel || storedLlmModel === 'deepseek-chat'
+  ? 'deepseek-v4-flash'
+  : storedLlmModel
+const llmModel = ref(initialLlmModel)
+if (storedLlmModel === 'deepseek-chat') {
+  localStorage.setItem('welding_kg_llm_model', initialLlmModel)
+}
 
 function appendLlmConfig(formData: FormData) {
   if (llmApiKey.value.trim()) {
@@ -161,7 +168,7 @@ function saveLlmConfig() {
 function clearLlmConfig() {
   llmApiKey.value = ''
   llmBaseUrl.value = 'https://api.deepseek.com'
-  llmModel.value = 'deepseek-chat'
+  llmModel.value = 'deepseek-v4-flash'
   localStorage.removeItem('welding_kg_llm_api_key')
   localStorage.setItem('welding_kg_llm_base_url', llmBaseUrl.value)
   localStorage.setItem('welding_kg_llm_model', llmModel.value)
@@ -838,7 +845,7 @@ onUnmounted(stopCheckerFlow)
                   <el-form-item label="模型">
                     <el-input
                       v-model="llmModel"
-                      placeholder="deepseek-chat"
+                      placeholder="deepseek-v4-flash"
                     />
                   </el-form-item>
                   <div class="ai-config-actions">

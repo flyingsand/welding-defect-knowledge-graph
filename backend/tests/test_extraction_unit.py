@@ -1,4 +1,6 @@
 import json
+import threading
+import time
 import uuid
 
 import pytest
@@ -44,7 +46,7 @@ def test_get_llm_config_uses_deepseek_defaults(app_module, monkeypatch):
 
     assert api_key == "test-key"
     assert base_url == "https://api.deepseek.com"
-    assert model == "deepseek-chat"
+    assert model == "deepseek-v4-flash"
 
 
 def test_get_llm_config_accepts_openai_compatible_config(app_module, monkeypatch):
@@ -84,7 +86,8 @@ def test_extraction_prompt_has_no_fixed_node_or_edge_limit(app_module):
     assert "最多返回" not in system_prompt
     assert "12 个节点" not in system_prompt
     assert "18 条关系" not in system_prompt
-    assert "不要人为限制实体和关系数量" in system_prompt
+    assert "相同概念只创建一个节点" in system_prompt
+    assert "当前输入只是文档的一小块" in system_prompt
 
 
 def test_extract_entities_success_on_first_attempt(
@@ -175,52 +178,113 @@ def test_request_graph_extraction_raises_when_finish_reason_is_length(app_module
     class FakeClient:
         chat = FakeChat()
 
-    with pytest.raises(ValueError, match="被截断"):
+    with pytest.raises(app_module.LLMTruncatedError, match="被截断") as exc_info:
         app_module.request_graph_extraction(FakeClient(), "fake-model", "气孔文本")
+    assert exc_info.value.partial_content == '{"nodes": [], "edges": []}'
 
 
-def test_extract_entities_retries_after_length_error(
-    app_module, monkeypatch, sample_graph, sample_graph_json
-):
-    calls = []
+def test_deepseek_v4_json_request_disables_thinking(app_module):
+    assert app_module.structured_llm_request_options("deepseek-v4-flash") == {
+        "extra_body": {"thinking": {"type": "disabled"}}
+    }
+    assert app_module.structured_llm_request_options("custom-model") == {}
 
-    def fake_request(client, model, text, schema_def=None, repair_instruction=None):
-        calls.append({"text": text, "repair_instruction": repair_instruction})
-        if len(calls) == 1:
-            raise app_module.LLMTruncatedError("AI 返回内容被截断，请减少输入内容或重试")
-        return sample_graph_json
+    captured = {}
 
-    monkeypatch.setattr(app_module, "get_llm_config", lambda overrides=None: ("key", "url", "model"))
-    monkeypatch.setattr(app_module, "get_openai_client", lambda llm_config=None: object())
-    monkeypatch.setattr(app_module, "request_graph_extraction", fake_request)
+    class FakeChoice:
+        finish_reason = "stop"
 
-    assert_generated_graph_matches(app_module.extract_entities_with_llm("气孔可通过视觉检测识别。"), sample_graph)
-    assert len(calls) == 2
-    assert "输出被截断" in calls[1]["repair_instruction"]
+        class message:
+            content = '{"nodes": [], "edges": []}'
+
+    class FakeResponse:
+        choices = [FakeChoice()]
+
+    class FakeCompletions:
+        def create(self, **kwargs):
+            captured.update(kwargs)
+            return FakeResponse()
+
+    class FakeClient:
+        class chat:
+            completions = FakeCompletions()
+
+    app_module.request_graph_extraction(
+        FakeClient(), "deepseek-v4-flash", "气孔文本"
+    )
+
+    assert captured["extra_body"] == {"thinking": {"type": "disabled"}}
 
 
-def test_extract_entities_shortens_text_after_truncation(
+def test_truncated_chunk_is_bisected_only_once(
     app_module, monkeypatch, sample_graph_json
 ):
-    long_text = "焊" * 7000
     calls = []
 
     def fake_request(client, model, text, schema_def=None, repair_instruction=None):
-        calls.append({"text": text, "repair_instruction": repair_instruction})
-        if len(calls) == 1:
-            raise app_module.LLMTruncatedError("AI 返回内容被截断，请减少输入内容或重试")
+        calls.append(text)
+        if "截断兜底" not in text:
+            raise app_module.LLMTruncatedError("AI 返回内容被截断", "partial")
         return sample_graph_json
 
+    monkeypatch.setenv("LLM_CHUNK_CHARS", "1200")
+    monkeypatch.setenv("LLM_CHUNK_OVERLAP_CHARS", "120")
     monkeypatch.setattr(app_module, "get_llm_config", lambda overrides=None: ("key", "url", "model"))
     monkeypatch.setattr(app_module, "get_openai_client", lambda llm_config=None: object())
     monkeypatch.setattr(app_module, "request_graph_extraction", fake_request)
 
-    app_module.extract_entities_single_pass(long_text)
+    result = app_module.extract_entities_with_llm("焊" * 1000)
 
-    assert calls[0]["text"].startswith("焊" * 5000)
-    assert calls[0]["text"].endswith("...(truncated)")
-    assert calls[1]["text"].startswith("焊" * 3000)
-    assert calls[1]["text"].endswith("...(truncated)")
+    assert result["nodes"]
+    assert len(calls) == 3
+    assert sum("截断兜底" in text for text in calls) == 2
+
+
+def test_failed_fallback_child_skips_only_its_original_chunk(
+    app_module, monkeypatch
+):
+    def graph_json(node_id, name):
+        return json.dumps({
+            "nodes": [{"id": node_id, "label": "Feature", "name": name, "properties": {}}],
+            "edges": [],
+        }, ensure_ascii=False)
+
+    def fake_request(client, model, text, schema_def=None, repair_instruction=None):
+        if "分块 1/2" in text and "截断兜底" not in text:
+            raise app_module.LLMTruncatedError("AI 返回内容被截断")
+        if "分块 1/2，截断兜底 2/2" in text:
+            raise app_module.LLMTruncatedError("AI 返回内容被截断")
+        if "分块 2/2" in text:
+            return graph_json("feature_second", "第二块特征")
+        return graph_json("feature_fallback", "不应保留的兜底特征")
+
+    monkeypatch.setenv("LLM_CHUNK_CHARS", "1000")
+    monkeypatch.setenv("LLM_CHUNK_OVERLAP_CHARS", "0")
+    monkeypatch.setattr(app_module, "get_llm_config", lambda overrides=None: ("key", "url", "model"))
+    monkeypatch.setattr(app_module, "get_openai_client", lambda llm_config=None: object())
+    monkeypatch.setattr(app_module, "request_graph_extraction", fake_request)
+
+    result = app_module.extract_entities_with_llm("焊" * 2000)
+
+    assert [node["name"] for node in result["nodes"]] == ["第二块特征"]
+
+
+def test_all_chunks_truncate_after_single_fallback(app_module, monkeypatch):
+    calls = []
+
+    def always_truncated(client, model, text, schema_def=None, repair_instruction=None):
+        calls.append(text)
+        raise app_module.LLMTruncatedError("AI 返回内容被截断")
+
+    monkeypatch.setenv("LLM_CHUNK_CHARS", "1000")
+    monkeypatch.setenv("LLM_CHUNK_OVERLAP_CHARS", "0")
+    monkeypatch.setattr(app_module, "get_llm_config", lambda overrides=None: ("key", "url", "model"))
+    monkeypatch.setattr(app_module, "get_openai_client", lambda llm_config=None: object())
+    monkeypatch.setattr(app_module, "request_graph_extraction", always_truncated)
+
+    with pytest.raises(RuntimeError, match="所有文档分块"):
+        app_module.extract_entities_with_llm("焊" * 2000)
+    assert len(calls) == 6
 
 
 def test_extract_entities_drops_edges_that_reference_missing_nodes(app_module, monkeypatch):
@@ -251,10 +315,26 @@ def test_split_text_chunks_uses_overlap(app_module):
     assert chunks == ["abcd", "defg", "ghij"]
 
 
-def test_split_text_chunks_respects_max_chunks(app_module):
-    chunks = app_module.split_text_chunks("abcdefghij", chunk_chars=3, overlap_chars=0, max_chunks=2)
+def test_split_text_chunks_raises_before_dropping_document_tail(app_module):
+    with pytest.raises(ValueError, match="最大分块容量"):
+        app_module.split_text_chunks("abcdefghij", chunk_chars=3, overlap_chars=0, max_chunks=2)
 
-    assert chunks == ["abc", "def"]
+
+def test_split_text_chunks_prefers_paragraph_boundary(app_module):
+    text = "甲" * 800 + "\n\n" + "乙" * 800
+    chunks = app_module.split_text_chunks(text, chunk_chars=1000, overlap_chars=0, max_chunks=3)
+
+    assert chunks == ["甲" * 800 + "\n\n", "乙" * 800]
+
+
+def test_default_chunking_covers_report_sized_text(app_module):
+    text = "焊" * 4534
+    chunks = app_module.split_text_chunks(text)
+
+    assert len(chunks) == 5
+    assert all(len(chunk) <= 1200 for chunk in chunks)
+    assert chunks[0].startswith(text[:100])
+    assert chunks[-1].endswith(text[-100:])
 
 
 def test_merge_graph_data_deduplicates_nodes_and_edges(app_module):
@@ -591,3 +671,37 @@ def test_extract_entities_with_llm_chunks_long_text(app_module, monkeypatch):
     for node in result["nodes"]:
         assert node["id"].startswith("node_")
         uuid.UUID(node["id"].removeprefix("node_"))
+
+
+def test_chunk_requests_respect_shared_concurrency_limit(app_module, monkeypatch):
+    lock = threading.Lock()
+    active = 0
+    max_active = 0
+
+    def fake_request(client, model, text, schema_def=None, repair_instruction=None):
+        nonlocal active, max_active
+        chunk_no = text.split("[文档分块 ", 1)[1].split("/", 1)[0]
+        with lock:
+            active += 1
+            max_active = max(max_active, active)
+        time.sleep(0.02)
+        with lock:
+            active -= 1
+        return json.dumps({
+            "nodes": [{
+                "id": f"feature_{chunk_no}", "label": "Feature",
+                "name": f"特征{chunk_no}", "properties": {},
+            }],
+            "edges": [],
+        }, ensure_ascii=False)
+
+    monkeypatch.setenv("LLM_CHUNK_CHARS", "1000")
+    monkeypatch.setenv("LLM_CHUNK_OVERLAP_CHARS", "0")
+    monkeypatch.setenv("LLM_CHUNK_CONCURRENCY", "2")
+    monkeypatch.setattr(app_module, "get_llm_config", lambda overrides=None: ("key", "url", "model"))
+    monkeypatch.setattr(app_module, "get_openai_client", lambda llm_config=None: object())
+    monkeypatch.setattr(app_module, "request_graph_extraction", fake_request)
+
+    app_module.extract_entities_with_llm("焊" * 4000)
+
+    assert max_active == 2

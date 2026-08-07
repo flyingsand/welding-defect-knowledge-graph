@@ -77,10 +77,14 @@ docker compose down --volumes     # 停止并删除所有项目数据
 | `BACKEND_PORT` | `5001` | 后端宿主机端口 |
 | `DEEPSEEK_API_KEY` | 空 | 启用 DeepSeek 抽取 |
 | `OPENAI_API_KEY` | 空 | 启用其他 OpenAI-compatible 服务 |
-| `LLM_CHUNK_CHARS` | `5000` | 长文本分块大小 |
-| `LLM_MAX_CHUNKS` | `12` | 单次最大分块数 |
+| `LLM_CHUNK_CHARS` | `1200` | 按段落或句子边界切分的目标分块大小 |
+| `LLM_CHUNK_OVERLAP_CHARS` | `120` | 相邻分块及一次性截断兜底的重叠字符数 |
+| `LLM_MAX_CHUNKS` | `48` | 单次最大分块数；不足以覆盖全文时明确报错 |
+| `LLM_CHUNK_CONCURRENCY` | `3` | 并行抽取的最大分块数 |
 
-两类 LLM 配置同时存在时优先使用项目请求中的配置，其次为 DeepSeek 环境变量。不要将真实 Key 提交到 Git。
+两类 LLM 配置同时存在时优先使用项目请求中的配置，其次为 DeepSeek 环境变量。默认模型为 `deepseek-v4-flash`；对 DeepSeek V4 的结构化 JSON 请求会关闭 thinking，以缩短抽取时间。不要将真实 Key 提交到 Git。
+
+文档上传会先并行分块抽取。单个分块输出被截断时只会再二分一次；任一兜底子块仍截断就跳过该原始分块，所有分块都失败时上传才报错。
 
 ## 本地开发
 

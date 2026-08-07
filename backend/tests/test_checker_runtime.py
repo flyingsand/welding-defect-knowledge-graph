@@ -15,12 +15,11 @@ def test_ai_prompts_include_complete_signal_catalog_and_routing_protocol(app_mod
     extraction_prompt, _ = app_module.build_extraction_prompts("低电压异常")
     merge_prompt, _ = app_module.build_llm_node_merge_prompts({"nodes": [], "edges": []})
     for key in signal_catalog():
-        assert f"key={key}" in extraction_prompt
+        assert f"- {key}：" in extraction_prompt
         assert f"key={key}" in merge_prompt
     for required in ("中文描述=", "来源检查器=", "业务含义=", "典型触发=", "严重度=", "传播机制="):
-        assert required in extraction_prompt
-    assert "不匹配信号不激活节点" in extraction_prompt
-    assert "禁止通配符" in extraction_prompt
+        assert required in merge_prompt
+    assert "accepted_signals 规则" in extraction_prompt
     assert "SIGNALS_TO" in extraction_prompt
     assert "Checker -> ProcessFactor/Feature/Anomaly -> WeldingDefect" in extraction_prompt
     assert "不得生成 Checker -> Anomaly" in extraction_prompt
@@ -189,7 +188,7 @@ def test_project_checker_context_is_in_extraction_prompt_and_reuses_real_id(app_
     assert "checker_voltage_real" in prompt
     assert '"outputs": ["voltage.low", "voltage.high"]' in prompt
     assert "不得在 nodes 中重新生成" in prompt
-    assert "edge.source" in prompt
+    assert "作为 edge 端点" in prompt
 
     parsed = app_module.load_graph_json(
         '{"nodes":[{"id":"low","label":"Anomaly","name":"低电压异常","properties":{}}],'
@@ -380,7 +379,7 @@ def test_existing_data_types_are_passed_to_ai_and_reused_as_edge_endpoints(app_m
     assert '"modality": "current"' in prompt
     assert "必须直接使用其真实 id" in prompt
     assert "禁止使用 ImageData、VoltageSignal、CurrentSignal、SoundSignal" in prompt
-    assert "禁止用 HAS_FEATURE 或 CAN_DETECT 替代信号链路" in prompt
+    assert "HAS_FEATURE 和 CAN_DETECT 只用于不参与运行时传播的静态知识" in prompt
     assert "DataType -[FEEDS_CHECKER]-> Checker" in prompt
     assert "data_current_real" in context["external_node_ids"]
 

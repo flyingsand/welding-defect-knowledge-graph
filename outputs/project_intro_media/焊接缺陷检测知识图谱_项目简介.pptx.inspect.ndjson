@@ -1,0 +1,44 @@
+{"kind":"deck","id":"pr/e0h0gr","name":"Deck"}
+{"kind":"layout","layoutId":"277a9b55-39ea-45f5-8c3a-3ec8f66b21b2","name":"Master","type":"master"}
+{"kind":"layout","layoutId":"f1940f80-b598-4b4b-b3d0-eeb0b28773b3","name":"Title Slide","type":"title"}
+{"kind":"slide","id":"sl/rnqo9p","slide":1,"title":"WELDING QUALITY · KNOWLEDGE GRAPH","textShapes":12}
+{"kind":"shape","id":"sh/x8bidsby","slide":1,"name":"accent-rule","bbox":[48,38,92,7]}
+{"kind":"textbox","id":"sh/a5kzixcn","slide":1,"name":"eyebrow","text":"WELDING QUALITY · KNOWLEDGE GRAPH","textPreview":"WELDING QUALITY · KNOWLEDGE GRAPH","textChars":33,"textLines":1,"bbox":[48,57,540,28]}
+{"kind":"textbox","id":"sh/b6t0b2t8","slide":1,"name":"title","text":"焊接缺陷检测知识图谱","textPreview":"焊接缺陷检测知识图谱","textChars":10,"textLines":1,"bbox":[48,106,560,104]}
+{"kind":"textbox","id":"sh/kvmho7ap","slide":1,"name":"subtitle","text":"把缺陷、成因、样本与多模态信号组织成可查询、可解释、可扩展的质量知识底座。","textPreview":"把缺陷、成因、样本与多模态信号组织成可查询、可解释、可扩展的质量知识底座。","textChars":37,"textLines":1,"bbox":[48,220,545,102]}
+{"kind":"shape","id":"sh/lwvihcba","slide":1,"name":"metric-bg-0","bbox":[48,366,150,112]}
+{"kind":"textbox","id":"sh/y94zmxsj","slide":1,"name":"metric-num-0","text":"28","textPreview":"28","textChars":2,"textLines":1,"bbox":[64,376,118,52]}
+{"kind":"textbox","id":"sh/jud0f2t4","slide":1,"name":"metric-label-0","text":"实体","textPreview":"实体","textChars":2,"textLines":1,"bbox":[64,430,118,30]}
+{"kind":"shape","id":"sh/0zihcnul","slide":1,"name":"metric-bg-1","bbox":[224,366,150,112]}
+{"kind":"textbox","id":"sh/10ri58bq","slide":1,"name":"metric-num-1","text":"32","textPreview":"32","textChars":2,"textLines":1,"bbox":[240,376,118,52]}
+{"kind":"textbox","id":"sh/tcv6lg3q","slide":1,"name":"metric-label-1","text":"关系","textPreview":"关系","textChars":2,"textLines":1,"bbox":[240,430,118,30]}
+{"kind":"shape","id":"sh/sbmpcb2l","slide":1,"name":"metric-bg-2","bbox":[400,366,150,112]}
+{"kind":"textbox","id":"sh/7adoj6l0","slide":1,"name":"metric-num-2","text":"4","textPreview":"4","textChars":1,"textLines":1,"bbox":[416,376,118,52]}
+{"kind":"textbox","id":"sh/6947a1kf","slide":1,"name":"metric-label-2","text":"数据模态","textPreview":"数据模态","textChars":4,"textLines":1,"bbox":[416,430,118,30]}
+{"kind":"textbox","id":"sh/h0fqp032","slide":1,"name":"stack","text":"Neo4j  ×  Flask  ×  Vue 3  ×  ECharts","textPreview":"Neo4j  ×  Flask  ×  Vue 3  ×  ECharts","textChars":37,"textLines":1,"bbox":[48,526,530,34]}
+{"kind":"textbox","id":"sh/gf6pgv2h","slide":1,"name":"caption","text":"离线 Demo 可直接演示；AI 知识抽取与语义融合按需启用","textPreview":"离线 Demo 可直接演示；AI 知识抽取与语义融合按需启用","textChars":30,"textLines":1,"bbox":[48,568,545,52]}
+{"kind":"shape","id":"sh/fed8nqlw","slide":1,"name":"image-backing","bbox":[640,40,592,600]}
+{"kind":"textbox","id":"sh/p4fqt03y","slide":1,"name":"page","text":"01","textPreview":"01","textChars":2,"textLines":1,"bbox":[1174,661,58,22]}
+{"kind":"image","id":"im/dgfylcvi","slide":1,"name":"","geometry":"roundRect","alt":"焊接缺陷知识图谱平台的真实演示界面","bbox":[652,52,568,576]}
+{"kind":"notes","id":"nt/rnqo9p","slide":1,"text":"[Sources]\n- 项目 README：/Users/feng/Documents/焊接缺陷检测知识图谱/README.md\n- 项目界面截图：/Users/feng/Documents/焊接缺陷检测知识图谱/docs/demo.png"}
+{"kind":"slide","id":"sl/a73mz4","slide":2,"title":"从多源数据到可解释诊断，形成完整闭环","textShapes":13}
+{"kind":"shape","id":"sh/gzyhc7il","slide":2,"name":"accent-rule","bbox":[48,38,92,7]}
+{"kind":"textbox","id":"sh/fyp0j210","slide":2,"name":"title","text":"从多源数据到可解释诊断，形成完整闭环","textPreview":"从多源数据到可解释诊断，形成完整闭环","textChars":18,"textLines":1,"bbox":[48,66,1128,78]}
+{"kind":"textbox","id":"sh/exgzax0f","slide":2,"name":"lead","text":"当前项目已跑通知识管理与交互演示，并为规则检查、模型预测和标准依据预留统一接口。","textPreview":"当前项目已跑通知识管理与交互演示，并为规则检查、模型预测和标准依据预留统一接口。","textChars":40,"textLines":1,"bbox":[48,142,1080,50]}
+{"kind":"shape","id":"sh/poripcj2","slide":2,"name":"process-line","bbox":[122,318,1010,0]}
+{"kind":"shape","id":"sh/o3i1grih","slide":2,"name":"node-0","bbox":[122,295,46,46]}
+{"kind":"textbox","id":"sh/32p0nm1w","slide":2,"name":"node-num-0","text":"01","textPreview":"01","textChars":2,"textLines":1,"bbox":[122,295,46,46]}
+{"kind":"textbox","id":"sh/21gjeh0b","slide":2,"name":"label-0","text":"接入与抽取","textPreview":"接入与抽取","textChars":5,"textLines":1,"bbox":[122,228,280,42]}
+{"kind":"textbox","id":"sh/58nidsjy","slide":2,"name":"body-0","text":"文本、表格、PDF、图像与 200ms 电压/电流/声音信号统一入图。","textPreview":"文本、表格、PDF、图像与 200ms 电压/电流/声音信号统一入图。","textChars":35,"textLines":1,"bbox":[122,382,292,142]}
+{"kind":"shape","id":"sh/47eh4nid","slide":2,"name":"node-1","bbox":[493,295,46,46]}
+{"kind":"textbox","id":"sh/i9g7mpgz","slide":2,"name":"node-num-1","text":"02","textPreview":"02","textChars":2,"textLines":1,"bbox":[493,295,46,46]}
+{"kind":"textbox","id":"sh/japofuhk","slide":2,"name":"label-1","text":"关联与检查","textPreview":"关联与检查","textChars":5,"textLines":1,"bbox":[493,228,280,42]}
+{"kind":"textbox","id":"sh/4bypozyp","slide":2,"name":"body-1","text":"连接缺陷—特征—成因—方法；规则检查器传播异常并聚合告警。","textPreview":"连接缺陷—特征—成因—方法；规则检查器传播异常并聚合告警。","textChars":29,"textLines":1,"bbox":[493,382,292,142]}
+{"kind":"shape","id":"sh/5c76h4za","slide":2,"name":"node-2","bbox":[864,295,46,46]}
+{"kind":"textbox","id":"sh/6dg7q9gv","slide":2,"name":"node-num-2","text":"03","textPreview":"03","textChars":2,"textLines":1,"bbox":[864,295,46,46]}
+{"kind":"textbox","id":"sh/re9ojuhg","slide":2,"name":"label-2","text":"查询与解释","textPreview":"查询与解释","textChars":5,"textLines":1,"bbox":[864,228,280,42]}
+{"kind":"textbox","id":"sh/sfipszy1","slide":2,"name":"body-2","text":"交互浏览、人工审核与语义融合，让检测依据和诊断路径可追溯。","textPreview":"交互浏览、人工审核与语义融合，让检测依据和诊断路径可追溯。","textChars":29,"textLines":1,"bbox":[864,382,292,142]}
+{"kind":"shape","id":"sh/tgr6l4zm","slide":2,"name":"outcome-bg","bbox":[48,584,1136,76]}
+{"kind":"textbox","id":"sh/e107u9g7","slide":2,"name":"outcome","text":"目标：让焊接质量知识可复用，让异常判断有证据，让后续多模态模型可落地。","textPreview":"目标：让焊接质量知识可复用，让异常判断有证据，让后续多模态模型可落地。","textChars":35,"textLines":1,"bbox":[76,597,1080,50]}
+{"kind":"textbox","id":"sh/f29onehc","slide":2,"name":"page","text":"02","textPreview":"02","textChars":2,"textLines":1,"bbox":[1174,676,58,22]}
+{"kind":"notes","id":"nt/a73mz4","slide":2,"text":"[Sources]\n- 项目 README：/Users/feng/Documents/焊接缺陷检测知识图谱/README.md\n- 项目启动报告：/Users/feng/Documents/焊接缺陷检测知识图谱/docs/welding_kg_report.md\n- 技术报告要点：/Users/feng/Documents/焊接缺陷检测知识图谱/docs/technical_report_defect_review.md"}

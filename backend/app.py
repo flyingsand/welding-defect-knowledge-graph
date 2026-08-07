@@ -10,6 +10,7 @@ import re
 import tempfile
 import uuid
 import sqlite3
+import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -431,7 +432,7 @@ def get_llm_config(overrides=None):
         overrides.get("model")
         or os.getenv("DEEPSEEK_MODEL")
         or os.getenv("OPENAI_MODEL")
-        or "deepseek-chat"
+        or "deepseek-v4-flash"
     )
     return api_key, base_url, model
 
@@ -440,6 +441,13 @@ def get_openai_client(llm_config=None):
     """Create an OpenAI-compatible client for DeepSeek or legacy providers."""
     api_key, base_url, _ = get_llm_config(llm_config)
     return OpenAI(api_key=api_key, base_url=base_url)
+
+
+def structured_llm_request_options(model):
+    """Return provider-specific options for fast deterministic JSON generation."""
+    if model in {"deepseek-v4-flash", "deepseek-v4-pro"}:
+        return {"extra_body": {"thinking": {"type": "disabled"}}}
+    return {}
 
 
 class GraphValidationError(ValueError):
@@ -460,6 +468,10 @@ class JsonParseError(ValueError):
 
 class LLMTruncatedError(ValueError):
     """Raised when the provider stops because max_tokens was exhausted."""
+
+    def __init__(self, message, partial_content=""):
+        super().__init__(message)
+        self.partial_content = partial_content or ""
 
 
 def normalize_graph_data(
@@ -1266,6 +1278,7 @@ def request_llm_node_merge_groups(client, model, graph):
         temperature=0,
         max_tokens=int(os.getenv("LLM_MERGE_MAX_TOKENS", "6000")),
         response_format={"type": "json_object"},
+        **structured_llm_request_options(model),
     )
     choice = response.choices[0]
     if getattr(choice, "finish_reason", None) == "length":
@@ -1456,8 +1469,8 @@ def merge_graph_data_with_groups(graph, groups):
     return merged_graph
 
 
-def split_text_chunks(text, chunk_chars=5000, overlap_chars=300, max_chunks=12):
-    """Split long text for LLM extraction while keeping a small overlap between chunks."""
+def split_text_chunks(text, chunk_chars=1200, overlap_chars=120, max_chunks=48):
+    """Split all text near paragraph/sentence boundaries with bounded overlap."""
     if chunk_chars <= 0:
         raise ValueError("chunk_chars must be greater than 0")
     if overlap_chars < 0:
@@ -1469,14 +1482,32 @@ def split_text_chunks(text, chunk_chars=5000, overlap_chars=300, max_chunks=12):
     if len(text) <= chunk_chars:
         return [text]
 
+    boundary_groups = (("\n\n",), ("\n",), ("。", "！", "？", "；", ".", "!", "?", ";"))
     chunks = []
     start = 0
     while start < len(text) and len(chunks) < max_chunks:
-        end = min(start + chunk_chars, len(text))
+        hard_end = min(start + chunk_chars, len(text))
+        end = hard_end
+        if hard_end < len(text):
+            search_start = start + int(chunk_chars * 0.75)
+            for delimiters in boundary_groups:
+                candidates = [text.rfind(delimiter, search_start, hard_end) for delimiter in delimiters]
+                boundary = max(candidates)
+                if boundary >= search_start:
+                    delimiter_length = max(
+                        len(delimiter) for delimiter in delimiters
+                        if text.startswith(delimiter, boundary)
+                    )
+                    end = boundary + delimiter_length
+                    break
         chunks.append(text[start:end])
         if end >= len(text):
             break
-        start = end - overlap_chars
+        start = max(start + 1, end - overlap_chars)
+    if end < len(text):
+        raise ValueError(
+            f"文本超过最大分块容量：LLM_MAX_CHUNKS={max_chunks}，请增大该配置或缩短文档"
+        )
     return chunks
 
 
@@ -1622,6 +1653,19 @@ def build_signal_prompt_catalog():
 """.format(catalog="\n".join(rows))
 
 
+def build_extraction_signal_prompt_catalog():
+    """Render the compact signal facts needed during document extraction."""
+    rows = [
+        f"- {item['key']}：{item['description_zh']}（Checker: {item['checker_key']}）"
+        for item in signal_catalog_details()
+    ]
+    return """可引用的已实现信号：
+{catalog}
+
+accepted_signals 规则：缺失表示接收全部，[] 表示全部拒绝，非空数组只能使用上述 key，
+或使用本次新建 Checker 的 outputs；禁止猜测目录外 key。""".format(catalog="\n".join(rows))
+
+
 def build_project_checker_context(graph):
     """Expose real checker and DataType identities as reusable LLM endpoints."""
     checker_nodes = []
@@ -1672,7 +1716,6 @@ def build_checker_context_prompt(checker_context):
     context = {
         "checker_nodes": checker_context.get("checker_nodes", []),
         "data_type_nodes": checker_context.get("data_type_nodes", []),
-        "routing_edges": checker_context.get("routing_edges", checker_context.get("signals_to_edges", [])),
     }
     if not context["checker_nodes"] and not context["data_type_nodes"]:
         return "当前项目没有可直接引用的已注册检查器或 DataType 节点。"
@@ -1680,20 +1723,12 @@ def build_checker_context_prompt(checker_context):
 {json.dumps(context, ensure_ascii=False)}
 
 强制要求：
-- 上述检查器已存在，不得在 nodes 中重新生成、复制或改名，不得修改其受保护属性。
-- 上述 DataType 是当前项目的数据类型词表。创建新实体和新关系时，若语义对应其中某项，必须直接使用其真实 id 作为 edge.source 或 edge.target，不得在 nodes 中重复生成同名或同义 DataType。
-- edges 可以直接引用上述 DataType 的真实 id，它们无需出现在本次输出的 nodes 数组中。
-- 只有输入文本明确包含词表之外的新数据模态时，才允许创建新的 DataType 节点，并应在 properties.modality 中写明稳定的英文模态名。
-- 新节点语义与某检查器 outputs 匹配时，使用其真实 id 作为 edge.source，新节点 id 作为 target，关系 type 必须是 SIGNALS_TO。
-- 只要新建的 Feature 的 accepted_signals 与某检查器 outputs 有交集，必须生成该 Checker -[SIGNALS_TO]-> Feature，不得只创建孤立 Feature。
-- Checker 的直接检测输出必须建模为 Feature，不得把“电压过高”“电流跌落”等一次检测结果直接建成 Anomaly。Anomaly 仅用于 Feature 进一步汇聚或解释得到的复合异常状态。
-- 数据进入检查器必须使用 DataType -[FEEDS_CHECKER]-> Checker；检查器输出及后续 ProcessFactor、Feature、Anomaly、WeldingDefect 之间的运行时传播必须使用 SIGNALS_TO。
-- 文本描述可直接观测或计算的异常结果（如电压过高、电流跌落、声音能量突增、图像气孔置信度）时，优先生成具体 Feature，并形成 Checker -[SIGNALS_TO]-> Feature。
-- 文本描述工艺设定、材料、保护气体、表面状态等致因条件时使用 ProcessFactor；不要把同一含义同时生成为 Feature 和 ProcessFactor。
-- Checker 默认不得只连接最终 WeldingDefect。只有文本明确说明 Checker 直接输出缺陷分类结果时，才允许直连缺陷，并在 Checker properties.direct_defect_output 中写 true。
-- 只要关系表达检测结果、异常、特征或风险的传递，就必须使用 SIGNALS_TO，禁止用 HAS_FEATURE 或 CAN_DETECT 替代信号链路。
-- HAS_FEATURE 仅限完全不参与运行时传播的静态归属知识；能表达为信号链时不要生成 HAS_FEATURE。
-- edges 可引用上述检查器真实 id，它们无需出现在本次输出的 nodes 数组中。
+- 已有 Checker/DataType 必须直接使用其真实 id 作为 edge 端点，不得在 nodes 中重新生成、复制或修改；只有新的数据模态才创建 DataType。
+- 数据输入使用 DataType -[FEEDS_CHECKER]-> Checker，运行时结果传播统一使用 SIGNALS_TO。
+- 新 Feature 的 accepted_signals 命中某 Checker outputs 时，必须生成该 Checker -[SIGNALS_TO]-> Feature。
+- Checker 的直接可观测结果建成 Feature；多个 Feature 汇聚解释后才使用 Anomaly；工艺、材料和环境致因使用 ProcessFactor。
+- Checker 默认通过 Feature/ProcessFactor/Anomaly 再连接 WeldingDefect；只有明确直接分类时才可直连并设置 direct_defect_output=true。
+- HAS_FEATURE 和 CAN_DETECT 只用于不参与运行时传播的静态知识。
 """
 
 
@@ -1809,7 +1844,7 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 
     system_prompt = f"""你是焊接缺陷检测知识图谱构建专家。请从用户文本中抽取实体和关系，并严格返回 JSON，不要输出解释性文字。
 
-{build_signal_prompt_catalog()}
+{build_extraction_signal_prompt_catalog()}
 
 {build_checker_context_prompt(checker_context)}
 
@@ -1854,8 +1889,8 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 2. 节点 id 使用英文小写和下划线，保证唯一。
 3. 每个节点必须包含 id、label、name、properties。
 4. 每条关系必须包含 source、target、type、properties。
-5. 不要人为限制实体和关系数量；在输入文本支持的范围内尽量完整抽取重要实体、特征和关系。
-6. properties 中的 description 应简洁，不要复制长段原文。
+5. 只抽取当前文本分块明确支持的具体概念；相同概念只创建一个节点，不重复展开同义表述。
+6. properties 只保留有证据且审核需要的字段，description 使用一句短句，不复制原文。
 7. 如果文本中出现图片路径、波形路径、采样窗口、采样率、缺陷标签，请写入 properties。
 8. 如果文本只描述理论知识，也要抽取缺陷、特征和工艺因素。纯抽象方法类别可使用 DetectionMethod；只要方法包含输入模态、特征计算、阈值、规则或分类输出，就必须使用 Checker。
 9. 不要只抽取“焊接缺陷”“检测方法”这类高层概念；优先抽取文本中的具体缺陷名称、具体检测方法、具体传感器/模态、具体特征指标和异常表现。
@@ -1867,7 +1902,8 @@ def build_extraction_prompts(text, schema_def=None, repair_instruction=None, che
 15. 保留现有节点属性结构，accepted_signals 必须位于 properties 中，以便现有属性编辑器继续修改。
 16. 新 Checker 必须由对应 DataType 通过 FEEDS_CHECKER 输入，并通过 SIGNALS_TO 连接接受其 outputs 的下游节点。若下游是可直接观测或计算的异常结果，必须生成 Checker -> Feature；若是工艺设定、材料或环境致因条件才使用 ProcessFactor。Feature 的 accepted_signals 与 Checker outputs 有交集时，必须存在 Checker -[SIGNALS_TO]-> Feature。不得生成 Checker -> Anomaly 来替代这一级 Feature。
 17. 新 Checker 默认不能只有 Checker -[SIGNALS_TO]-> WeldingDefect 的直连关系；应建立 Checker -> ProcessFactor/Feature/Anomaly -> WeldingDefect 的分层链路。只有文本明确表示 Checker 直接输出缺陷分类时，才可设置 properties.direct_defect_output=true 后直连缺陷。
-18. 不得复制上方已有 Checker；文本没有明确业务依据时不要为了凑端点创建 Checker。"""
+18. 不得复制上方已有 Checker；文本没有明确业务依据时不要为了凑端点创建 Checker。
+19. 当前输入只是文档的一小块。输出应紧凑完整，不要补写其他分块可能包含的知识。"""
 
     repair_section = ""
     if repair_instruction:
@@ -1930,6 +1966,7 @@ def request_json_repair(client, model, content, error_message):
         temperature=0,
         max_tokens=int(os.getenv("LLM_REPAIR_MAX_TOKENS", "8000")),
         response_format={"type": "json_object"},
+        **structured_llm_request_options(model),
     )
     choice = response.choices[0]
     if getattr(choice, "finish_reason", None) == "length":
@@ -1956,18 +1993,27 @@ def request_graph_extraction(client, model, text, schema_def=None, repair_instru
         temperature=0.1,
         max_tokens=max_tokens,
         response_format={"type": "json_object"},
+        **structured_llm_request_options(model),
     )
     choice = response.choices[0]
     if getattr(choice, "finish_reason", None) == "length":
-        raise LLMTruncatedError("AI 返回内容被截断，请减少输入内容或重试")
+        raise LLMTruncatedError("AI 返回内容被截断", choice.message.content)
     return choice.message.content
 
 
-def extract_entities_single_pass(text, schema_def=None, client=None, model=None, llm_config=None, checker_context=None):
+def split_truncated_text(text, overlap_chars):
+    """Bisect one failed extraction window for a single bounded retry."""
+    midpoint = len(text) // 2
+    overlap_chars = max(0, min(overlap_chars, max(0, midpoint // 2)))
+    left_end = midpoint + overlap_chars // 2
+    right_start = midpoint - (overlap_chars - overlap_chars // 2)
+    return [text[:left_end], text[right_start:]]
+
+
+def extract_entities_single_pass(
+    text, schema_def=None, client=None, model=None, llm_config=None, checker_context=None,
+):
     """Extract one bounded text window with error-specific recovery."""
-    max_chars = 5000
-    if len(text) > max_chars:
-        text = text[:max_chars] + "\n...(truncated)"
     checker_context = checker_context or {}
     graph_load_kwargs = {
         "external_node_ids": checker_context.get("external_node_ids", []),
@@ -2012,18 +2058,10 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
                 **({"checker_context": checker_context} if checker_context else {}),
             )
             return load_graph_json(repaired_content, **graph_load_kwargs)
-        except LLMTruncatedError as truncated_error:
-            print(f"LLM extraction retrying with shorter input: {truncated_error}")
-            shorter_text = text[:3000] + ("\n...(truncated)" if len(text) > 3000 else "")
-            content = request_graph_extraction(
-                client,
-                model,
-                shorter_text,
-                schema_def,
-                repair_instruction="上一次输出被截断。请保持 JSON 完整，properties 简洁，优先保留文本中最明确的信息。",
-                **({"checker_context": checker_context} if checker_context else {}),
-            )
-            return load_graph_json(content, **graph_load_kwargs)
+        except LLMTruncatedError:
+            raise
+    except LLMTruncatedError:
+        raise
     except Exception as e:
         print(f"LLM extraction error: {e}")
         traceback.print_exc()
@@ -2032,16 +2070,10 @@ def extract_entities_single_pass(text, schema_def=None, client=None, model=None,
 
 def extract_entities_with_llm(text, schema_def=None, llm_config=None, checker_context=None):
     """Use LLM to extract entities and relationships from text."""
-    chunk_chars = int(os.getenv("LLM_CHUNK_CHARS", "5000"))
-    overlap_chars = int(os.getenv("LLM_CHUNK_OVERLAP_CHARS", "300"))
-    max_chunks = int(os.getenv("LLM_MAX_CHUNKS", "12"))
+    chunk_chars = int(os.getenv("LLM_CHUNK_CHARS", "1200"))
+    overlap_chars = int(os.getenv("LLM_CHUNK_OVERLAP_CHARS", "120"))
+    max_chunks = int(os.getenv("LLM_MAX_CHUNKS", "48"))
     chunk_concurrency = int(os.getenv("LLM_CHUNK_CONCURRENCY", "3"))
-
-    if len(text) <= chunk_chars:
-        graph = extract_entities_single_pass(text, schema_def, llm_config=llm_config,
-                                             checker_context=checker_context)
-        graph = remap_graph_node_ids(graph, (checker_context or {}).get("external_node_ids", []))
-        return finalize_extracted_signal_routes(graph, checker_context)
 
     chunks = split_text_chunks(
         text,
@@ -2051,17 +2083,53 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None, checker_co
     )
     _, _, model = get_llm_config(llm_config)
     chunk_concurrency = max(1, min(chunk_concurrency, len(chunks)))
+    request_slots = threading.BoundedSemaphore(chunk_concurrency)
 
-    def extract_chunk(idx, chunk):
-        chunk_text = f"[文档分块 {idx}/{len(chunks)}]\n{chunk}"
-        try:
-            return idx, extract_entities_single_pass(
+    def run_single(chunk_text):
+        with request_slots:
+            return extract_entities_single_pass(
                 chunk_text,
                 schema_def,
                 None,
                 model,
                 llm_config=llm_config,
                 checker_context=checker_context,
+            )
+
+    def extract_chunk(idx, chunk):
+        chunk_text = f"[文档分块 {idx}/{len(chunks)}]\n{chunk}"
+        try:
+            return idx, run_single(chunk_text)
+        except LLMTruncatedError as truncated_error:
+            child_texts = split_truncated_text(chunk, overlap_chars)
+            print(
+                f"LLM extraction chunk {idx}/{len(chunks)} truncated; "
+                f"retrying once with child sizes {[len(item) for item in child_texts]} "
+                f"(partial_chars={len(truncated_error.partial_content)})"
+            )
+
+            def extract_child(child_idx, child_text):
+                labeled_text = (
+                    f"[文档分块 {idx}/{len(chunks)}，截断兜底 {child_idx}/2]\n{child_text}"
+                )
+                try:
+                    return run_single(labeled_text)
+                except LLMTruncatedError as child_error:
+                    print(
+                        f"LLM extraction child {idx}.{child_idx} still truncated; "
+                        f"skipping original chunk (partial_chars={len(child_error.partial_content)})"
+                    )
+                    return None
+
+            with ThreadPoolExecutor(max_workers=2) as fallback_executor:
+                child_graphs = list(fallback_executor.map(
+                    lambda item: extract_child(*item),
+                    enumerate(child_texts, start=1),
+                ))
+            if any(graph is None for graph in child_graphs):
+                return idx, None
+            return idx, merge_graph_data(
+                child_graphs, (checker_context or {}).get("external_node_ids", [])
             )
         except Exception as e:
             raise RuntimeError(f"分块 {idx}/{len(chunks)} 抽取失败：{e}") from e
@@ -2076,9 +2144,15 @@ def extract_entities_with_llm(text, schema_def=None, llm_config=None, checker_co
             idx, graph = future.result()
             graphs_by_idx[idx] = graph
 
-    graphs = [graphs_by_idx[idx] for idx in sorted(graphs_by_idx)]
+    graphs = [
+        graphs_by_idx[idx] for idx in sorted(graphs_by_idx)
+        if graphs_by_idx[idx] is not None
+    ]
+    if not graphs:
+        raise RuntimeError("AI 抽取失败：所有文档分块的输出均被截断")
     external_ids = (checker_context or {}).get("external_node_ids", [])
-    graph = remap_graph_node_ids(merge_graph_data(graphs, external_ids), external_ids)
+    combined_graph = graphs[0] if len(graphs) == 1 else merge_graph_data(graphs, external_ids)
+    graph = remap_graph_node_ids(combined_graph, external_ids)
     return finalize_extracted_signal_routes(graph, checker_context)
 
 

@@ -1,0 +1,38 @@
+{"kind":"deck","id":"pr/g09zv9","name":"Deck"}
+{"kind":"layout","layoutId":"387badc5-ec4c-46cc-8b18-a23f6b837eaf","name":"Master","type":"master"}
+{"kind":"layout","layoutId":"cbf7eca3-54df-4080-a81b-8300aeaa84f8","name":"Title Slide","type":"title"}
+{"kind":"slide","id":"sl/f9cgq3","slide":1,"title":"REAL-TIME CHECKING DEMO","textShapes":12}
+{"kind":"shape","id":"sh/natk3ux8","slide":1,"name":"accent-rule","bbox":[48,38,92,7]}
+{"kind":"textbox","id":"sh/8b2lczet","slide":1,"name":"eyebrow","text":"REAL-TIME CHECKING DEMO","textPreview":"REAL-TIME CHECKING DEMO","textChars":23,"textLines":1,"bbox":[48,57,540,28]}
+{"kind":"textbox","id":"sh/9cb25kfe","slide":1,"name":"title","text":"多信号实时检查：异常沿图谱传播并聚合","textPreview":"多信号实时检查：异常沿图谱传播并聚合","textChars":18,"textLines":1,"bbox":[48,102,555,138]}
+{"kind":"textbox","id":"sh/adk3epwz","slide":1,"name":"subtitle","text":"电流、电压、声音与图像检查器同时运行；节点按 accepted_signals 过滤，只接收声明的异常类型。","textPreview":"电流、电压、声音与图像检查器同时运行；节点按 accepted_signals 过滤，只接收声明的异常类型。","textChars":54,"textLines":1,"bbox":[48,250,545,88]}
+{"kind":"shape","id":"sh/vetk7uxk","slide":1,"name":"metric-bg-0","bbox":[48,366,150,112]}
+{"kind":"textbox","id":"sh/wf2lgze5","slide":1,"name":"metric-num-0","text":"59","textPreview":"59","textChars":2,"textLines":1,"bbox":[64,376,118,52]}
+{"kind":"textbox","id":"sh/hgb294fq","slide":1,"name":"metric-label-0","text":"实体","textPreview":"实体","textChars":2,"textLines":1,"bbox":[64,430,118,30]}
+{"kind":"shape","id":"sh/ihk3i9wv","slide":1,"name":"metric-bg-1","bbox":[224,366,150,112]}
+{"kind":"textbox","id":"sh/jidkbexg","slide":1,"name":"metric-num-1","text":"66","textPreview":"66","textChars":2,"textLines":1,"bbox":[240,376,118,52]}
+{"kind":"textbox","id":"sh/ru1cza5s","slide":1,"name":"metric-label-1","text":"关系","textPreview":"关系","textChars":2,"textLines":1,"bbox":[240,430,118,30]}
+{"kind":"shape","id":"sh/qtsvq5o7","slide":1,"name":"metric-bg-2","bbox":[400,366,150,112]}
+{"kind":"textbox","id":"sh/dwju1kny","slide":1,"name":"metric-num-2","text":"5","textPreview":"5","textChars":1,"textLines":1,"bbox":[416,376,118,52]}
+{"kind":"textbox","id":"sh/cvadsf6d","slide":1,"name":"metric-label-2","text":"实时检查器","textPreview":"实时检查器","textChars":5,"textLines":1,"bbox":[416,430,118,30]}
+{"kind":"textbox","id":"sh/3qhcva5g","slide":1,"name":"stack","text":"运行一次  ·  播放样例流  ·  重置窗口","textPreview":"运行一次  ·  播放样例流  ·  重置窗口","textChars":23,"textLines":1,"bbox":[48,526,530,34]}
+{"kind":"textbox","id":"sh/2p8bm5ov","slide":1,"name":"caption","text":"异常信号保留来源、路径、严重度和时间窗口，为实时告警与解释提供依据。","textPreview":"异常信号保留来源、路径、严重度和时间窗口，为实时告警与解释提供依据。","textChars":34,"textLines":1,"bbox":[48,568,545,58]}
+{"kind":"shape","id":"sh/psjux0nm","slide":1,"name":"image-backing","bbox":[640,40,592,600]}
+{"kind":"textbox","id":"sh/nmlc7u50","slide":1,"name":"page","text":"01","textPreview":"01","textChars":2,"textLines":1,"bbox":[1174,661,58,22]}
+{"kind":"image","id":"im/b2psful0","slide":1,"name":"","geometry":"roundRect","alt":"检查器运行后的异常信号传播高亮图","bbox":[652,52,568,576]}
+{"kind":"notes","id":"nt/f9cgq3","slide":1,"text":"[Sources]\n- 用户提供的检查器信号传播高亮图：/var/folders/8c/fx_81v195jb6yv_ws2rn4_4w0000gn/T/codex-clipboard-00d8e66c-94c2-4d6e-b534-68fa301107f4.png\n- 检查器运行逻辑：/Users/feng/Documents/焊接缺陷检测知识图谱/backend/checker_runtime.py\n- 前端交互实现：/Users/feng/Documents/焊接缺陷检测知识图谱/frontend/kg-frontend/src/views/ProjectView.vue"}
+{"kind":"slide","id":"sl/n55of9","slide":2,"title":"AI 添加与融合节点，让图谱知识持续迭代","textShapes":8}
+{"kind":"shape","id":"sh/utkvu943","slide":2,"name":"accent-rule","bbox":[48,38,92,7]}
+{"kind":"textbox","id":"sh/hgbepo3u","slide":2,"name":"title","text":"AI 添加与融合节点，让图谱知识持续迭代","textPreview":"AI 添加与融合节点，让图谱知识持续迭代","textChars":20,"textLines":1,"bbox":[48,66,1128,72]}
+{"kind":"textbox","id":"sh/gf2dwjm9","slide":2,"name":"lead","text":"新知识经过人工审核后进入图谱；语义重复节点形成建议组，确认后再安全融合。","textPreview":"新知识经过人工审核后进入图谱；语义重复节点形成建议组，确认后再安全融合。","textChars":36,"textLines":1,"bbox":[48,140,1120,48]}
+{"kind":"shape","id":"sh/3idwrel0","slide":2,"name":"ai-add-frame","bbox":[48,210,540,330]}
+{"kind":"shape","id":"sh/5kveto3q","slide":2,"name":"ai-merge-frame","bbox":[630,210,540,330]}
+{"kind":"textbox","id":"sh/rmdwvylw","slide":2,"name":"ai-add-title","text":"AI 添加节点","textPreview":"AI 添加节点","textChars":7,"textLines":1,"bbox":[48,554,540,38]}
+{"kind":"textbox","id":"sh/ql4f2tkb","slide":2,"name":"ai-add-body","text":"支持 7 类文件；实体与关系审核后写入图谱。","textPreview":"支持 7 类文件；实体与关系审核后写入图谱。","textChars":22,"textLines":1,"bbox":[48,594,520,58]}
+{"kind":"textbox","id":"sh/87utc7a1","slide":2,"name":"ai-merge-title","text":"AI 融合节点","textPreview":"AI 融合节点","textChars":7,"textLines":1,"bbox":[630,554,540,38]}
+{"kind":"textbox","id":"sh/ts3u5srm","slide":2,"name":"ai-merge-body","text":"语义重复节点形成建议组；人工选择保留节点后合并。","textPreview":"语义重复节点形成建议组；人工选择保留节点后合并。","textChars":24,"textLines":1,"bbox":[630,594,520,58]}
+{"kind":"textbox","id":"sh/65cbaxsb","slide":2,"name":"outcome","text":"AI 提升知识整理效率，人工审核保障图谱质量。","textPreview":"AI 提升知识整理效率，人工审核保障图谱质量。","textChars":23,"textLines":1,"bbox":[48,664,1050,34]}
+{"kind":"textbox","id":"sh/76lc329w","slide":2,"name":"page","text":"02","textPreview":"02","textChars":2,"textLines":1,"bbox":[1174,676,58,22]}
+{"kind":"image","id":"im/je5oj61o","slide":2,"name":"","geometry":"roundRect","alt":"审核 AI 抽取节点与关系结果的真实界面","bbox":[56,218,524,314]}
+{"kind":"image","id":"im/lgn6lgju","slide":2,"name":"","geometry":"roundRect","alt":"审核 AI 节点合并建议的真实界面","bbox":[638,218,524,314]}
+{"kind":"notes","id":"nt/n55of9","slide":2,"text":"[Sources]\n- 用户提供的 AI 抽取审核界面：/var/folders/8c/fx_81v195jb6yv_ws2rn4_4w0000gn/T/codex-clipboard-f7add23f-1c5e-42ec-b77d-c10fbffbec36.png\n- 用户提供的 AI 节点合并审核界面：/var/folders/8c/fx_81v195jb6yv_ws2rn4_4w0000gn/T/codex-clipboard-a897a13d-4db0-4ee1-a5e0-d8ace9ae3793.png\n- AI 抽取、审核与融合逻辑：/Users/feng/Documents/焊接缺陷检测知识图谱/backend/app.py"}
