@@ -35,6 +35,23 @@ from interactive_demo import (
     INTERACTIVE_DEMO_PROJECT_NAME,
     INTERACTIVE_SAMPLES,
 )
+from diagnosis_engine import diagnose_from_graph
+from diagnosis_runtime import (
+    CATEGORY_ALIASES,
+    DIAGNOSABLE_CATEGORIES,
+    DiagnosisInputError,
+    DiagnosisPolicy,
+    DiagnosisSessionRegistry,
+    normalize_classification,
+)
+from model_inference import (
+    DETECTION_METHODS,
+    ModelInferenceError,
+    model_adapter_status,
+    run_model_inference,
+    select_detection_method,
+)
+from continuous_data import ContinuousDataError, continuous_records
 
 # ── Config ──────────────────────────────────────────────
 NEO4J_URI = os.getenv("NEO4J_URI", "bolt://localhost:7687")
@@ -45,6 +62,9 @@ DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(__file__), "knowledg
 SIGNAL_SOURCE_ROOT = os.getenv(
     "SIGNAL_SOURCE_ROOT", os.path.join(os.path.dirname(__file__), "signal_sources")
 )
+DIAGNOSIS_CONSECUTIVE_IMAGES = int(os.getenv("DIAGNOSIS_CONSECUTIVE_IMAGES", "5"))
+DIAGNOSIS_RECOVERY_IMAGES = int(os.getenv("DIAGNOSIS_RECOVERY_IMAGES", "3"))
+DIAGNOSIS_MINIMUM_CLASS_SCORE = float(os.getenv("DIAGNOSIS_MINIMUM_CLASS_SCORE", "0"))
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
@@ -52,6 +72,12 @@ os.makedirs(SIGNAL_SOURCE_ROOT, exist_ok=True)
 
 app = Flask(__name__)
 CORS(app)
+
+diagnosis_sessions = DiagnosisSessionRegistry(DiagnosisPolicy(
+    consecutive_anomaly_images=DIAGNOSIS_CONSECUTIVE_IMAGES,
+    recovery_normal_images=DIAGNOSIS_RECOVERY_IMAGES,
+    minimum_class_score=DIAGNOSIS_MINIMUM_CLASS_SCORE,
+))
 
 # ── Neo4j Driver ────────────────────────────────────────
 driver = None
@@ -3056,6 +3082,217 @@ def reset_project_checker_state(pid):
         return jsonify(project_runtime(pid).reset(payload.get("run_id")))
     except LookupError as e:
         return jsonify({"error": str(e)}), 404
+
+
+# ── Diagnostic MVP ─────────────────────────────────────
+def diagnosis_error_response(exc, status=400):
+    body = {"error": {"code": exc.code, "message": str(exc)}}
+    if exc.field_name:
+        body["error"]["field"] = exc.field_name
+    return jsonify(body), status
+
+
+@app.route("/api/diagnosis/capabilities", methods=["GET"])
+def get_diagnosis_capabilities():
+    aliases = {}
+    for alias, code in CATEGORY_ALIASES.items():
+        aliases.setdefault(code, []).append(alias)
+    return jsonify({
+        "schema_version": "diagnostic-mvp.v1",
+        "diagnosable_categories": sorted(DIAGNOSABLE_CATEGORIES),
+        "category_aliases": aliases,
+        "default_policy": diagnosis_sessions.default_policy.__dict__,
+        "event_aggregation": {
+            "counting_mode": "any_consecutive_diagnosable_anomaly",
+            "category_selection": "highest_mean_class_score_in_trigger_window",
+            "low_confidence_margin": 0.10,
+        },
+        "state_storage": "single_process_memory",
+        "accepted_classifier_format": "multimodal-welding-interface.v2 prediction JSON",
+        "detection_methods": DETECTION_METHODS,
+        "model_adapter": model_adapter_status(),
+    })
+
+
+@app.route("/api/diagnosis/model/status", methods=["GET"])
+def get_multimodal_model_status():
+    status = model_adapter_status()
+    return jsonify(status), 200 if status["ready"] else 503
+
+
+@app.route("/api/projects/<pid>/diagnosis/infer", methods=["POST"])
+def infer_multimodal_sample(pid):
+    try:
+        ensure_project_exists(pid)
+        image = request.files.get("image")
+        sequence = request.files.get("sequence")
+        if image is None or sequence is None:
+            raise ModelInferenceError(
+                "missing_model_input", "必须同时上传一张图片和一个 Current/Voltage/Sound CSV", 400
+            )
+        result = run_model_inference(
+            image.read(), image.filename,
+            sequence.read(), sequence.filename,
+        )
+        result = select_detection_method(result, request.form.get("detection_method", "fusion"))
+        return jsonify(result)
+    except ModelInferenceError as exc:
+        return jsonify({"error": {"code": exc.code, "message": str(exc)}}), exc.status
+    except LookupError as exc:
+        return jsonify({"error": {"code": "project_not_found", "message": str(exc)}}), 404
+
+
+@app.route("/api/projects/<pid>/diagnosis/continuous/prepare", methods=["POST"])
+def prepare_continuous_record(pid):
+    try:
+        ensure_project_exists(pid)
+        signals = request.files.get("signals")
+        audio = request.files.get("audio")
+        if signals is None or audio is None:
+            raise ContinuousDataError(
+                "missing_continuous_input", "必须同时选择电流电压.npz和音频.wav", 400
+            )
+        if not str(signals.filename or "").lower().endswith(".npz"):
+            raise ContinuousDataError("invalid_npz_type", "signals必须是NPZ文件")
+        if not str(audio.filename or "").lower().endswith(".wav"):
+            raise ContinuousDataError("invalid_audio_type", "audio必须是WAV文件")
+        return jsonify(continuous_records.create(signals.read(), audio.read())), 201
+    except ContinuousDataError as exc:
+        return jsonify({"error": {"code": exc.code, "message": str(exc)}}), exc.status
+    except LookupError as exc:
+        return jsonify({"error": {"code": "project_not_found", "message": str(exc)}}), 404
+
+
+@app.route(
+    "/api/projects/<pid>/diagnosis/continuous/<continuous_session_id>/infer",
+    methods=["POST"],
+)
+def infer_continuous_frame(pid, continuous_session_id):
+    try:
+        ensure_project_exists(pid)
+        image = request.files.get("image")
+        if image is None:
+            raise ContinuousDataError("missing_frame_image", "必须上传当前帧图片", 400)
+        try:
+            frame_position = int(request.form.get("frame_position", ""))
+        except (TypeError, ValueError) as exc:
+            raise ContinuousDataError("invalid_frame_position", "frame_position必须是整数") from exc
+        frame = continuous_records.get(continuous_session_id).frame_input(frame_position)
+        prediction = run_model_inference(
+            image.read(), image.filename,
+            frame["sequence_bytes"], f"frame_{frame['frame_number']:06d}.csv",
+        )
+        prediction = select_detection_method(
+            prediction, request.form.get("detection_method", "fusion")
+        )
+        return jsonify({
+            "frame_number": frame["frame_number"],
+            "frame_time_s": frame["frame_time_s"],
+            "waveform": frame["waveform"],
+            "prediction": prediction,
+        })
+    except ContinuousDataError as exc:
+        return jsonify({"error": {"code": exc.code, "message": str(exc)}}), exc.status
+    except ModelInferenceError as exc:
+        return jsonify({"error": {"code": exc.code, "message": str(exc)}}), exc.status
+    except LookupError as exc:
+        return jsonify({"error": {"code": "project_not_found", "message": str(exc)}}), 404
+
+
+@app.route(
+    "/api/projects/<pid>/diagnosis/continuous/<continuous_session_id>",
+    methods=["DELETE"],
+)
+def close_continuous_record(pid, continuous_session_id):
+    try:
+        ensure_project_exists(pid)
+        if not continuous_records.close(continuous_session_id):
+            raise ContinuousDataError("continuous_session_not_found", "连续数据会话不存在", 404)
+        return jsonify({"status": "closed"})
+    except ContinuousDataError as exc:
+        return jsonify({"error": {"code": exc.code, "message": str(exc)}}), exc.status
+    except LookupError as exc:
+        return jsonify({"error": {"code": "project_not_found", "message": str(exc)}}), 404
+
+
+@app.route("/api/projects/<pid>/diagnosis/sessions", methods=["POST"])
+def create_diagnosis_session(pid):
+    payload = request.get_json(silent=True) or {}
+    try:
+        ensure_project_exists(pid)
+        session = diagnosis_sessions.create(
+            pid,
+            context=payload.get("context"),
+            policy=payload.get("policy"),
+            session_id=payload.get("session_id"),
+        )
+        return jsonify(session.snapshot()), 201
+    except DiagnosisInputError as exc:
+        status = 409 if exc.code == "session_exists" else 400
+        return diagnosis_error_response(exc, status)
+    except LookupError as exc:
+        return jsonify({"error": {"code": "project_not_found", "message": str(exc)}}), 404
+
+
+@app.route("/api/projects/<pid>/diagnosis/sessions/<session_id>", methods=["GET"])
+def get_diagnosis_session(pid, session_id):
+    try:
+        ensure_project_exists(pid)
+        return jsonify(diagnosis_sessions.get(pid, session_id).snapshot())
+    except LookupError as exc:
+        return jsonify({"error": {"code": "not_found", "message": str(exc)}}), 404
+
+
+@app.route("/api/projects/<pid>/diagnosis/sessions/<session_id>", methods=["DELETE"])
+def close_diagnosis_session(pid, session_id):
+    try:
+        ensure_project_exists(pid)
+        state = diagnosis_sessions.close(pid, session_id)
+        return jsonify({"status": "closed", "session": state})
+    except LookupError as exc:
+        return jsonify({"error": {"code": "not_found", "message": str(exc)}}), 404
+
+
+@app.route("/api/projects/<pid>/diagnosis/sessions/<session_id>/frames", methods=["POST"])
+def submit_diagnosis_frame(pid, session_id):
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return diagnosis_error_response(
+            DiagnosisInputError("invalid_json", "请求体必须是 JSON 对象")
+        )
+    try:
+        ensure_project_exists(pid)
+        session = diagnosis_sessions.get(pid, session_id)
+        prediction_payload = payload.get("prediction")
+        if prediction_payload is None and ("predicted_label" in payload or "predicted_class" in payload):
+            prediction_payload = payload
+        classification = normalize_classification(prediction_payload)
+        frame_id = payload.get("frame_id") or payload.get("sample_id")
+        observation_context = payload.get("context")
+        if observation_context is not None and not isinstance(observation_context, dict):
+            raise DiagnosisInputError("invalid_context", "context 必须是对象", "context")
+        result = session.process(frame_id, classification, observation_context)
+        if result["new_event"]:
+            graph = get_graph_data(pid)
+            diagnosis_context = dict(session.context)
+            for key, value in result["new_event"].get("observed_context", {}).items():
+                if isinstance(value, dict) and isinstance(diagnosis_context.get(key), dict):
+                    diagnosis_context[key] = {**diagnosis_context[key], **value}
+                else:
+                    diagnosis_context[key] = value
+            result["diagnosis"] = diagnose_from_graph(
+                graph,
+                result["new_event"]["category"],
+                diagnosis_context,
+                limit=3,
+            )
+        else:
+            result["diagnosis"] = None
+        return jsonify(result)
+    except DiagnosisInputError as exc:
+        return diagnosis_error_response(exc, 422)
+    except LookupError as exc:
+        return jsonify({"error": {"code": "not_found", "message": str(exc)}}), 404
 
 
 @app.route("/api/projects/<pid>/demo/merge", methods=["POST"])

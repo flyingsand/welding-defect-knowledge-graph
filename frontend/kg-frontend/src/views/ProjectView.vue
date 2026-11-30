@@ -770,6 +770,9 @@ onUnmounted(stopCheckerFlow)
           <h2>{{ project.name || '加载中...' }}</h2>
         </div>
         <div class="top-right">
+          <el-button type="danger" plain @click="router.push(`/project/${projectId}/diagnosis`)">
+            缺陷诊断工作台
+          </el-button>
           <el-tag v-if="stats.node_count" type="primary" effect="plain">
             {{ stats.node_count }} 个实体
           </el-tag>

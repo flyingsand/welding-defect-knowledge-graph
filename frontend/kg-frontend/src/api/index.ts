@@ -84,6 +84,40 @@ export const getProjectCheckerState = (projectId: string) =>
 export const resetProjectCheckers = (projectId: string, runId?: string) =>
   api.post(`/projects/${projectId}/checker/reset`, { run_id: runId })
 
+// ── Diagnostic MVP ──
+export const getDiagnosisCapabilities = () => api.get('/diagnosis/capabilities')
+export const createDiagnosisSession = (projectId: string, data: any) =>
+  api.post(`/projects/${projectId}/diagnosis/sessions`, data)
+export const getDiagnosisSession = (projectId: string, sessionId: string) =>
+  api.get(`/projects/${projectId}/diagnosis/sessions/${encodeURIComponent(sessionId)}`)
+export const submitDiagnosisFrame = (projectId: string, sessionId: string, data: any) =>
+  api.post(`/projects/${projectId}/diagnosis/sessions/${encodeURIComponent(sessionId)}/frames`, data)
+export const closeDiagnosisSession = (projectId: string, sessionId: string) =>
+  api.delete(`/projects/${projectId}/diagnosis/sessions/${encodeURIComponent(sessionId)}`)
+export const inferMultimodalSample = (projectId: string, data: FormData) =>
+  api.post(`/projects/${projectId}/diagnosis/infer`, data, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 300000,
+  })
+export const prepareContinuousDiagnosis = (projectId: string, data: FormData) =>
+  api.post(`/projects/${projectId}/diagnosis/continuous/prepare`, data, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 300000,
+  })
+export const inferContinuousFrame = (
+  projectId: string,
+  continuousSessionId: string,
+  data: FormData,
+) => api.post(
+  `/projects/${projectId}/diagnosis/continuous/${encodeURIComponent(continuousSessionId)}/infer`,
+  data,
+  { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 300000 },
+)
+export const closeContinuousDiagnosis = (projectId: string, continuousSessionId: string) =>
+  api.delete(
+    `/projects/${projectId}/diagnosis/continuous/${encodeURIComponent(continuousSessionId)}`,
+  )
+
 export const loadWeldingDemo = (projectId: string) =>
   api.post(`/projects/${projectId}/demo/welding`)
 

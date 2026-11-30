@@ -43,6 +43,12 @@ docs/ignore/
 *.tmp
 *.bak
 
+# Local multimodal model runtime
+model_adapter/**/.venv/
+model_adapter/**/runtime/
+model_adapter/**/models/*.joblib
+model_adapter/**/models/*.pt
+
 # Editors and operating systems
 .vscode/
 .idea/

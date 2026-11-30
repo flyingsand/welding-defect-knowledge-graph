@@ -13,6 +13,7 @@
 - 可选调用 DeepSeek 或 OpenAI-compatible API 从文本自动抽取实体关系。
 - 支持长文本分块抽取、规则节点合并和带人工确认的 AI 语义融合。
 - 内置多信号检查器 Demo：Python 装饰器注册检查函数，异常信号按节点属性过滤、传播并聚合告警。
+- 缺陷诊断工作台支持连续数据回放、异常报警和知识图谱原因回溯。
 
 ## 架构
 
@@ -111,6 +112,24 @@ cd frontend/kg-frontend
 corepack enable
 pnpm install --frozen-lockfile
 VITE_API_TARGET=http://localhost:5001 pnpm dev
+```
+
+## 诊断模型
+
+后端可在没有模型权重时启动。诊断 API 可以接收外部模型的分类结果，工作台的本地推理功能需要另行安装模型环境。模型状态可通过 `GET /api/diagnosis/model/status` 查看，缺少组件时会返回 HTTP 503 和缺失文件列表。
+
+`model_adapter/multimodal_v2/` 存放适配器源码、依赖清单和模型文件校验清单。将对应的 `.pt` 和 `.joblib` 文件放进 `models/`，并在兼容的 Python 环境中安装该目录的 `requirements.txt`。本地运行时默认使用适配器目录下的 `.venv/bin/python`。
+
+使用 Docker 推理时，通过 Compose 覆盖文件将准备好的模型目录挂载到后端，并设置容器内的路径。模型目录需要允许写入临时数据，Python 环境须在与后端容器兼容的 Linux 环境中创建。
+
+```yaml
+services:
+  backend:
+    volumes:
+      - /absolute/path/to/multimodal_v2:/opt/welding-model
+    environment:
+      MULTIMODAL_MODEL_ROOT: /opt/welding-model
+      MULTIMODAL_MODEL_PYTHON: /opt/welding-model/.venv/bin/python
 ```
 
 ## 测试

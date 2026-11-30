@@ -1,0 +1,7 @@
+{
+  "input_dir": "input",
+  "output_dir": "output",
+  "model_manifest": "models/model_manifest.json",
+  "sound_sample_rate_hz": 10000.0,
+  "sound_offset_mode": "none"
+}

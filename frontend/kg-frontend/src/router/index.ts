@@ -18,6 +18,11 @@ const router = createRouter({
       name: 'interactive-demo',
       component: () => import('../views/InteractiveDemoView.vue'),
     },
+    {
+      path: '/project/:id/diagnosis',
+      name: 'diagnosis-workbench',
+      component: () => import('../views/DiagnosisView.vue'),
+    },
   ],
 })
 

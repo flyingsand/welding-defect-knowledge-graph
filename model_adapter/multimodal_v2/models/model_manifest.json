@@ -1,0 +1,68 @@
+{
+  "schema_version": "multimodal-welding-interface.v2",
+  "class_order": ["正常", "未焊透", "焊漏", "焊偏", "气孔"],
+  "normal_label": "正常",
+  "feature_names": [
+    "P01", "P02", "P03", "P04", "P05", "P06", "P07", "P08", "P09", "P10", "P11", "P12",
+    "current_A_rms", "current_A_mean", "current_A_peak_to_peak", "current_A_peak_factor_p2p_over_rms", "current_A_kurtosis",
+    "voltage_V_rms", "voltage_V_mean", "voltage_V_peak_to_peak", "voltage_V_peak_factor_p2p_over_rms", "voltage_V_kurtosis",
+    "sound_zcr", "sound_energy_sum", "sound_std", "sound_rms", "sound_mean", "sound_waveform_factor",
+    "sound_spectral_entropy_0_5000hz", "sound_F1_energy", "sound_F1_amplitude_std", "sound_F2_energy",
+    "sound_F2_amplitude_std", "sound_F3_energy", "sound_F3_amplitude_std"
+  ],
+  "validation_weights": {"RF": 0.6863731656184486, "SVM": 0.6585604472396925, "KNN": 0.6844164919636617},
+  "dd_threshold": 0.5,
+  "files": {
+    "image": {"path": "models/best_image_model.pt", "sha256": "961e14498c487cabf08e16adf4ecabc192a34cfff9752f8fed9f60e5e303f0bc"},
+    "RF": {"path": "models/model_RF.joblib", "sha256": "00fa1be29f50646d9f9fd06e6745a6716ce3a1dc56716f75f580385fca8641c8"},
+    "SVM": {"path": "models/model_SVM.joblib", "sha256": "f79e3d4d08b0248324c6e3f78330adb978532c6694604dfead42ee4ab5b9cd91"},
+    "KNN": {"path": "models/model_KNN.joblib", "sha256": "7a1e3467c2300f90f4c0f00ab7c92cc600b793375b737eb8205ffe0ee2b1640d"}
+  },
+  "training_signal_window": {
+    "current_voltage_samples": "311-312",
+    "sound_samples": 1142,
+    "new_interface_expected_rows": 2000
+  },
+  "limitations": [
+    "五类分数是加权模型分数，不是经过概率校准的缺陷发生概率。",
+    "旧模型训练采集链路与当前 2000 点同步 CSV 不同，结果属于跨数据域试运行。",
+    "旧模型没有错边类别，不能用焊偏分数代替错边识别。"
+  ],
+  "training_reference_q01_q99": {
+    "P01": {"q01": 0.6048895800113678, "q99": 5.183348112106322},
+    "P02": {"q01": 6.771122131347656, "q99": 14.855884943008423},
+    "P03": {"q01": 0.5479721528291702, "q99": 5.927557287216185},
+    "P04": {"q01": 0.5944899713993073, "q99": 4.60048394680023},
+    "P05": {"q01": -0.3715766304731369, "q99": 5.543213596343984},
+    "P06": {"q01": -0.3594982743263244, "q99": 2.9849244427680857},
+    "P07": {"q01": -0.37494516253471377, "q99": 3.977045392990112},
+    "P08": {"q01": -0.08899005353450772, "q99": 3.8118888998031597},
+    "P09": {"q01": 0.32355932384729386, "q99": 4.897628636360167},
+    "P10": {"q01": 0.5486565190553665, "q99": 5.576689586639401},
+    "P11": {"q01": -0.10048839166760441, "q99": 4.0696680736541735},
+    "P12": {"q01": -0.11455596022307869, "q99": 4.064973487854004},
+    "current_A_rms": {"q01": 31.79292910347173, "q99": 218.93766895661935},
+    "current_A_mean": {"q01": 15.845155656472045, "q99": 197.5401017207058},
+    "current_A_peak_to_peak": {"q01": 80.25287103652954, "q99": 466.34916292190553},
+    "current_A_peak_factor_p2p_over_rms": {"q01": 1.3892870001168807, "q99": 4.820636370535213},
+    "current_A_kurtosis": {"q01": 1.154630646590824, "q99": 9.639907868687432},
+    "voltage_V_rms": {"q01": 6.535781517376287, "q99": 28.60502763791179},
+    "voltage_V_mean": {"q01": 3.35025358375735, "q99": 21.707770431759542},
+    "voltage_V_peak_to_peak": {"q01": 17.452538468390703, "q99": 65.46986389160156},
+    "voltage_V_peak_factor_p2p_over_rms": {"q01": 1.2136211793911782, "q99": 3.0308610887850267},
+    "voltage_V_kurtosis": {"q01": 1.0796128672113738, "q99": 4.779281113282511},
+    "sound_zcr": {"q01": 0.0, "q99": 0.3426818580192813},
+    "sound_energy_sum": {"q01": 0.000120925595983791, "q99": 0.026434210361912746},
+    "sound_std": {"q01": 0.0, "q99": 0.004793054826701923},
+    "sound_rms": {"q01": 0.00032540618155205196, "q99": 0.00481116351122443},
+    "sound_mean": {"q01": -0.000651237634769, "q99": 0.0006503023324622},
+    "sound_waveform_factor": {"q01": 1.0, "q99": 2.367723122540234},
+    "sound_spectral_entropy_0_5000hz": {"q01": 7.532755304196207e-14, "q99": 4.79079605541974},
+    "sound_F1_energy": {"q01": 3.636557124079579e-33, "q99": 1.8365751523688083},
+    "sound_F1_amplitude_std": {"q01": 4.1665562249703394e-18, "q99": 0.14784618903578026},
+    "sound_F2_energy": {"q01": 4.9156296086115946e-33, "q99": 0.8350173029686053},
+    "sound_F2_amplitude_std": {"q01": 5.001786673624993e-18, "q99": 0.08226779528835979},
+    "sound_F3_energy": {"q01": 6.0386869472358756e-33, "q99": 4.780434100439158},
+    "sound_F3_amplitude_std": {"q01": 7.083242763321708e-18, "q99": 0.20800985794878837}
+  }
+}
